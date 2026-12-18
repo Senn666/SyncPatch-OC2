@@ -29,7 +29,7 @@ dotnet build src/SyncPatchOC2/SyncPatchOC2.csproj
 | 引用 | 来源 |
 |---|---|
 | BepInEx / 0Harmony | `BepInEx/core/` |
-| UnityEngine / UnityEngine.CoreModule / Assembly-CSharp | `Overcooked2_Data/Managed/` |
+| UnityEngine / UnityEngine.CoreModule / UnityEngine.PhysicsModule / Assembly-CSharp | `Overcooked2_Data/Managed/` |
 
 BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.dll` 内，无需单独引用。
 

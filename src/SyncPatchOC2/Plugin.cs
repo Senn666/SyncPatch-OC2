@@ -9,8 +9,8 @@ using UnityEngine;
 namespace SyncPatchOC2
 {
     /// <summary>
-    /// 插件入口。骨架阶段：只建立配置、日志、角色探测、Example 通道注册与 Patch 调度框架；
-    /// 不安装任何改变同步行为的 patch（全部由配置显式开启，默认关闭）。
+    /// 插件入口。默认 PatchEnabled=false → 只初始化运行时对象，不安装任何 hook，游戏行为与原版一致。
+    /// 开启后：安装 Awake postfix 接入 Example 通道，客机软切换跳过纠正。
     /// </summary>
     [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
     public sealed class SyncPatchPlugin : BaseUnityPlugin
@@ -18,45 +18,62 @@ namespace SyncPatchOC2
         private PluginConfig _config;
         private LogRouter _log;
         private RoleDetector _role;
-        private ExampleChannel _channel;
+        private GameBridge _bridge;
+        private ChannelHub _hub;
         private PatchManager _patches;
+        private bool _ready;
 
         private void Awake()
         {
             _config = new PluginConfig(Config);
             _log = new LogRouter(Logger, _config);
             _role = new RoleDetector(_log);
-            _channel = new ExampleChannel(_log, _config, _role);
-            _patches = new PatchManager(_log, _config, _channel, _role);
+            _bridge = new GameBridge(_log);
+            _hub = new ChannelHub(_log, _config, _role, _bridge);
+            _patches = new PatchManager(_log);
 
-            _log.Raw("[SyncPatchOC2] v" + PluginInfo.Version + " 已加载（骨架阶段，未启用任何同步改动）");
+            _log.Raw("[SyncPatchOC2] v" + PluginInfo.Version + " 已加载");
+            _ready = true;
 
-            // 骨架阶段只做只读注册与探测；真正的 patch 安装放在 PatchManager，
-            // 由配置显式开启，且在阶段 3 才填入具体 hook。
-            _channel.TryRegisterPayload();
-            _role.Refresh();
+            // 仅开关开启时装 hook；关闭时完全不触碰游戏同步路径。
+            if (_config.PatchEnabled.Value)
+            {
+                _patches.Install(_config, _role, _bridge, _hub);
+                PatchRuntime.TryEnsureChannelReady();
+                _log.Warn("补丁开关已开启（PatchEnabled=true）");
+            }
+            else
+            {
+                _log.Info("补丁开关关闭：行为与原版一致；仅只读诊断可用");
+            }
         }
 
         private void Update()
         {
-            // 低频刷新角色探测，便于后续握手状态机使用。
+            if (!_ready)
+            {
+                return;
+            }
+
             if (_config.DiagnosticsEnabled.Value)
             {
                 _role.RefreshThrottled();
             }
 
-            if (_config.PatchEnabled.Value && _role.IsClient)
+            if (_config.PatchEnabled.Value)
             {
-                _patches.EnsureInstalled();
+                PatchRuntime.Tick(Time.unscaledTime);
             }
         }
 
         private void OnDestroy()
         {
-            if (_patches != null)
+            if (!_ready)
             {
-                _patches.UninstallAll();
+                return;
             }
+            _patches.UninstallAll();
+            PatchRuntime.Shutdown();
         }
     }
 }

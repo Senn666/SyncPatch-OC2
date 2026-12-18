@@ -1,3 +1,5 @@
+using System;
+using HarmonyLib;
 using SyncPatchOC2.Config;
 using SyncPatchOC2.Inspection;
 using SyncPatchOC2.Logging;
@@ -6,42 +8,64 @@ using SyncPatchOC2.Net;
 namespace SyncPatchOC2.Patch
 {
     /// <summary>
-    /// Hook 安装调度框架。骨架阶段：无论配置如何都不安装任何 patch，保证"默认与原版一致"。
-    /// 阶段 3 在此填入具体 hook：
-    ///   - 主机：ServerChefSynchroniser.BuildMessageForRecipient（物理对齐后下发，B1）
-    ///   - 客机：ClientChefSynchroniser.RunCorrection（软切换后跳过纠正，D1）
-    ///   - 收发：Example 通道 hello/ack/converged（C2）
-    /// 具体方法签名以 local/reverse-notes.md 为准，不在此编造。
+    /// Hook 安装调度（阶段 3）：
+    /// - MultiplayerController.Awake postfix：接入 Example 通道（只读，不改同步）
+    /// - ClientChefSynchroniser.RunCorrection prefix：软切换后跳过纠正
+    /// 安装失败一律降级为只读，不拖垮游戏。所有行为受 PatchEnabled 开关控制。
     /// </summary>
     internal sealed class PatchManager
     {
         private readonly LogRouter _log;
-        private readonly PluginConfig _config;
-        private readonly ExampleChannel _channel;
-        private readonly RoleDetector _role;
-        private bool _warned;
+        private readonly Harmony _harmony;
+        private bool _installed;
 
-        public PatchManager(LogRouter log, PluginConfig config, ExampleChannel channel, RoleDetector role)
+        public PatchManager(LogRouter log)
         {
             _log = log;
-            _config = config;
-            _channel = channel;
-            _role = role;
+            _harmony = new Harmony(PluginInfo.Guid);
+        }
+
+        public void Install(PluginConfig config, RoleDetector role, GameBridge bridge, ChannelHub hub)
+        {
+            if (_installed)
+            {
+                return;
+            }
+            try
+            {
+                PatchRuntime.Initialise(_log, config, role, bridge, hub);
+                _harmony.PatchAll(typeof(PatchManager).Assembly);
+                _installed = true;
+                _log.Info("补丁 hook 安装完成（PatchEnabled=true 生效）");
+            }
+            catch (Exception ex)
+            {
+                _installed = false;
+                _log.Warn("补丁 hook 安装失败，降级为只读：" + ex.GetType().Name + " " + ex.Message);
+            }
         }
 
         public void EnsureInstalled()
         {
-            if (!_warned)
-            {
-                _warned = true;
-                _log.Warn("补丁开关已开启，但当前为骨架阶段：未安装任何 hook，游戏行为与原版一致。");
-            }
-            // TODO(阶段 3): 依角色安装 host/client patch；失败时降级只读，不拖垮游戏。
+            // 兼容旧调用：实际安装由 Plugin 入口在开关开启时显式 Install
         }
 
         public void UninstallAll()
         {
-            // TODO(阶段 3): Harmony.UnpatchSelf / 逐个撤销。
+            if (!_installed)
+            {
+                return;
+            }
+            try
+            {
+                PatchRuntime.Shutdown();
+                _harmony.UnpatchSelf();
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("补丁卸载异常：" + ex.GetType().Name);
+            }
+            _installed = false;
         }
     }
 }
