@@ -17,6 +17,14 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<bool> CsvEnabled;
         public readonly ConfigEntry<int> CsvMaxRows;
 
+        // B1 只读交互延迟探针（只观察，不改任何行为）
+        public readonly ConfigEntry<bool> ProbeEnabled;
+
+        // §11 降级兜底表现层平滑（默认关闭；仅渲染期偏移，不写物理/速度/位置记录）
+        public readonly ConfigEntry<bool> FallbackSmoothEnabled;
+        public readonly ConfigEntry<float> FallbackMaxOffsetMeters;
+        public readonly ConfigEntry<float> FallbackHalfLifeMs;
+
         // B/C 握手：Example 通道 hello/ack，未就绪保持原版行为。
         // 单一开关：由 PatchEnabled 控制，不再有独立 Handshake.Enabled（默认值曾为 false，导致只开主开关时客机发不出 hello）。
         public readonly ConfigEntry<float> HandshakeIntervalSeconds;
@@ -57,6 +65,15 @@ namespace SyncPatchOC2.Config
                 "结构化诊断 CSV（BepInEx/diagnostics.csv）。仅事件与偏差采样，不记坐标绝对值。");
             CsvMaxRows = file.Bind("Diagnostics", "CsvMaxRows", 5000,
                 "CSV 最大行数，超出后覆盖写，避免无限增长。");
+            ProbeEnabled = file.Bind("Probe", "Enabled", true,
+                "B1 只读交互逻辑延迟探针：CSV 记录 probe_client（按键到客机状态机生效）与 probe_host（主机处理耗时）。只观察，不改行为。");
+
+            FallbackSmoothEnabled = file.Bind("FallbackSmooth", "Enabled", false,
+                "§11 降级兜底平滑（默认关闭）：仅客机未握手/未收敛时，渲染期临时偏移 Chef 子物体掩盖回弹；不写物理/速度/位置记录，主机不启用。");
+            FallbackMaxOffsetMeters = file.Bind("FallbackSmooth", "MaxOffsetMeters", 0.38f,
+                "兜底平滑最大视觉偏移（米），夹在 0.05–0.65；默认 0.38。");
+            FallbackHalfLifeMs = file.Bind("FallbackSmooth", "HalfLifeMs", 36f,
+                "兜底平滑偏移衰减半衰期（毫秒），默认 36；下限 5ms。");
 
             HandshakeIntervalSeconds = file.Bind("Handshake", "IntervalSeconds", 1f,
                 "hello/heartbeat/coord 的心跳间隔（秒）。");

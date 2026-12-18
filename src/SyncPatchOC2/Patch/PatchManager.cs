@@ -38,6 +38,7 @@ namespace SyncPatchOC2.Patch
             {
                 PatchRuntime.Initialise(_log, config, role, bridge, hub, circuit, csv);
                 _harmony.PatchAll(typeof(PatchManager).Assembly);
+                InteractionProbePatcher.Install(_harmony, _log);
                 _installed = true;
                 _log.Info("补丁 hook 安装完成（PatchEnabled=true 生效）");
             }

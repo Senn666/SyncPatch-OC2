@@ -43,6 +43,8 @@ namespace SyncPatchOC2.Patch
             s_Circuit = circuit;
             s_Csv = csv;
             HostAuthority.Initialise(log, circuit);
+            InteractionProbe.Initialise(log, config, csv, role);
+            VisualFallbackSmoother.Initialise(log, config, role, circuit);
             s_Initialised = true;
         }
 
@@ -133,6 +135,9 @@ namespace SyncPatchOC2.Patch
                 // 熔断窗口滑过恢复必须在通道 Tick 之前独立推进，
                 // 否则熔断后 hub.Tick 不再被调用 → _circuit.Tick 永不执行 → 永久卡死。
                 s_Circuit.Tick();
+                // B1 探针只读统计与 §11 兜底平滑衰减/还原独立于熔断状态推进
+                InteractionProbe.Tick(now);
+                VisualFallbackSmoother.Tick(Time.unscaledDeltaTime);
                 if (s_Circuit.IsTripped)
                 {
                     return;
@@ -330,6 +335,8 @@ namespace SyncPatchOC2.Patch
 
         public static void Shutdown()
         {
+            VisualFallbackSmoother.Shutdown();
+            InteractionProbe.Shutdown();
             if (s_Hub != null)
             {
                 s_Hub.Shutdown();
