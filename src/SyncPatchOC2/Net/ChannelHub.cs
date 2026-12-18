@@ -67,6 +67,9 @@ namespace SyncPatchOC2.Net
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool Converged { get { return _converged; } }
+
+        /// <summary>主机侧是否至少有一个客机已完成握手并软切换收敛：主机徽标"生效中"必须以此为据。</summary>
+        public bool HasConvergedClient { get { return _convergedUsers.Count > 0; } }
         public float LastRtt { get { return _lastRtt; } }
         public uint LocalEntityId { get { return _localEntityId; } }
 
@@ -224,7 +227,7 @@ namespace SyncPatchOC2.Net
         /// <summary>客机每帧调用：节流发送 hello / heartbeat 与 coord。</summary>
         private void TickClient(float now)
         {
-            if (!_config.HandshakeEnabled.Value || !_callbacksHooked || !_payloadRegistered)
+            if (!_callbacksHooked || !_payloadRegistered)
             {
                 return;
             }

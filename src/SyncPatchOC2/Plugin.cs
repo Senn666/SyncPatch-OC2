@@ -29,6 +29,7 @@ namespace SyncPatchOC2
         private PatchManager _patches;
         private StatusHud _hud;
         private bool _ready;
+        private bool _warnedRestart;
 
         private void Awake()
         {
@@ -68,6 +69,13 @@ namespace SyncPatchOC2
             if (_config.DiagnosticsEnabled.Value)
             {
                 _role.RefreshThrottled();
+            }
+
+            if (_config.PatchEnabled.Value && !PatchRuntime.IsInstalled && !_warnedRestart)
+            {
+                // BepInEx 5 不监听 cfg 文件；即使在运行中被改值，hook 也只在启动时安装一次。
+                _warnedRestart = true;
+                _log.Warn("运行中打开 PatchEnabled：hook 仅在启动时安装，本次不生效，请重启游戏");
             }
 
             if (_config.PatchEnabled.Value)

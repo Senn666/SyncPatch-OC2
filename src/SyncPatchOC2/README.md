@@ -41,7 +41,7 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 |---|---|---|---|
 | General | PatchEnabled | false | 主开关；关时行为与原版一致 |
 | Diagnostics | Enabled / VerboseLog / CsvEnabled / CsvMaxRows | true / false / true / 5000 | 本地日志与 CSV 诊断 |
-| Handshake | Enabled / IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | false / 1 / 3 / 1 | 握手、心跳超时、换关实体重探测 |
+| Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
 | Handover | SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds | true / 0.2 / 2 | 软切换收敛阈值与超时 |
 | Safety | MaxCorrectionSpeed / MaxSnapDistanceMeters / CircuitMaxFailures / CircuitWindowSeconds | 6 / 2.5 / 8 / 60 | 对齐限速限距、熔断阈值 |
 | StatusHud | FontSize / BackgroundAlpha / OffsetX / OffsetY / AlwaysShow / ChangeVisibleSeconds | 14 / 0 / 20 / 20 / true / 3 | 左下角状态徽标 |
@@ -49,8 +49,12 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 ## 状态徽标
 
 左下角 IMGUI 小字，始终显示：`SyncPatch` 白色前缀 + 状态词分色——
-黄=未启用（补丁关）、红=未生效（已启用但未握手/收敛，含熔断）、绿=生效中（握手+收敛完成）。
+黄=未启用（补丁关）、红=未生效、绿=生效中。
+生效判定：**主机需至少一个客机完成握手并收敛**；**客机需自身握手+收敛**。主机单独开房未握手时显示红，不虚报绿。
 `AlwaysShow=false` 时改为状态变化后显示数秒再隐藏。
+
+> 配置**不是热更新**：BepInEx 5 不监听 cfg 文件，hook 只在插件启动时安装一次。
+> 改 `PatchEnabled` 等配置后必须**重启游戏**（两机都要）；运行中改值会在日志提示需重启。
 
 ## 诊断 CSV
 

@@ -17,8 +17,8 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<bool> CsvEnabled;
         public readonly ConfigEntry<int> CsvMaxRows;
 
-        // B/C 握手：Example 通道 hello/ack，未就绪保持原版行为
-        public readonly ConfigEntry<bool> HandshakeEnabled;
+        // B/C 握手：Example 通道 hello/ack，未就绪保持原版行为。
+        // 单一开关：由 PatchEnabled 控制，不再有独立 Handshake.Enabled（默认值曾为 false，导致只开主开关时客机发不出 hello）。
         public readonly ConfigEntry<float> HandshakeIntervalSeconds;
         public readonly ConfigEntry<float> HandshakeTimeoutSeconds;   // A2-1 心跳超时
         public readonly ConfigEntry<float> EntityRescanSeconds;       // A3-1 实体 ID 重探测间隔
@@ -58,8 +58,6 @@ namespace SyncPatchOC2.Config
             CsvMaxRows = file.Bind("Diagnostics", "CsvMaxRows", 5000,
                 "CSV 最大行数，超出后覆盖写，避免无限增长。");
 
-            HandshakeEnabled = file.Bind("Handshake", "Enabled", false,
-                "Example 通道 hello/ack 握手。未就绪的客机保持原版行为。");
             HandshakeIntervalSeconds = file.Bind("Handshake", "IntervalSeconds", 1f,
                 "hello/heartbeat/coord 的心跳间隔（秒）。");
             HandshakeTimeoutSeconds = file.Bind("Handshake", "TimeoutSeconds", 3f,

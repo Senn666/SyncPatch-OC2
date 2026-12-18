@@ -59,6 +59,15 @@ namespace SyncPatchOC2.Patch
             get { return s_Hub != null && s_Hub.ServerAcked && s_Hub.Converged; }
         }
 
+        /// <summary>
+        /// 主机是否真正在同步（供 UI 徽标读取）：必须有至少一个客机完成握手+收敛，
+        /// 不能只凭"通道就绪"就显示生效中（否则客机没连上时主机也会假绿）。
+        /// </summary>
+        public static bool IsServerEffective
+        {
+            get { return s_Hub != null && s_Hub.HasConvergedClient; }
+        }
+
         /// <summary>当前角色字符串（供 UI 徽标读取）。</summary>
         public static string RoleName
         {
@@ -110,7 +119,7 @@ namespace SyncPatchOC2.Patch
         /// <summary>每帧：通道 Tick（A2 超时/熔断）+ A3-1 本地实体 ID 定期重探测。</summary>
         public static void Tick(float now)
         {
-            if (!s_Initialised || !s_Config.PatchEnabled.Value || !s_Config.HandshakeEnabled.Value)
+            if (!s_Initialised || !s_Config.PatchEnabled.Value)
             {
                 return;
             }
@@ -168,7 +177,7 @@ namespace SyncPatchOC2.Patch
         /// </summary>
         public static bool ShouldRunCorrection(ClientChefSynchroniser instance)
         {
-            if (!s_Initialised || !s_Config.PatchEnabled.Value || !s_Config.HandshakeEnabled.Value)
+            if (!s_Initialised || !s_Config.PatchEnabled.Value)
             {
                 return true;
             }

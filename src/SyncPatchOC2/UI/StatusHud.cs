@@ -122,13 +122,13 @@ namespace SyncPatchOC2.UI
             return ColorPrefix + Prefix + ColorEnd + " " + color + state + ColorEnd;
         }
 
-        /// <summary>主机只要通道就绪即视为生效；客机需握手+收敛完成。</summary>
+        /// <summary>主机需有客机握手并收敛才算生效；客机需已握手+收敛。</summary>
         private static bool IsEffective()
         {
             string role = PatchRuntime.RoleName;
             if (role == "Server")
             {
-                return true;
+                return PatchRuntime.IsServerEffective;
             }
             if (role == "Client")
             {
