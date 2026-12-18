@@ -1,0 +1,16 @@
+NOTICE — OC2 SyncPatch
+
+本项目独立实现，不打包、不分发任何他人 Mod 或游戏本体素材。
+
+第三方组件与依赖（仅记录，不随仓库分发二进制）：
+
+1. BepInEx 5 x86 — 运行时注入框架，LGPL-2.1；由使用者自行安装。
+   来源：https://github.com/BepInEx/BepInEx
+2. Microsoft.NETFramework.ReferenceAssemblies 1.0.3 — 构建期引用程序集，MIT。
+   来源：https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies
+3. UnityEngine / Unity 2017.4.8f1 程序集 — 由 Unity Technologies 所有，仅以引用方式使用，不随仓库分发。
+4. Overcooked! 2 游戏本体 DLL — Team17 Limited / Ghost Town Games Ltd 所有。
+   仅作为本地逆向研究对象；逆向笔记留在本地 `local/`，不上传 GitHub；不内嵌、不分发游戏代码与素材。
+
+逆向资料政策：所有由游戏本体 DLL 观察得到的类名、字段、调用链与日志样本，均视为仅本地研究资料，
+不进入公开 git 历史与 GitHub 仓库。公开文档只描述通用技术现象与本项目自身实现。

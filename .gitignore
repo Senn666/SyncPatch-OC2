@@ -1,0 +1,19 @@
+# 内部资料 / 逆向内容：仅本地，禁止上传 GitHub
+local/
+docs/reverse-notes.md
+OC2_SyncPatch_规划书_2026-12-18.md
+SyncPatch-OC2_交接说明.md
+
+# 工作区内部数据
+.workbuddy/
+
+# 构建产物与 IDE 缓存
+bin/
+obj/
+.vs/
+*.dll
+*.pdb
+*.cache
+*.user
+*.suo
+*.log
