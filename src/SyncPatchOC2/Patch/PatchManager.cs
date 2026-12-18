@@ -3,7 +3,9 @@ using HarmonyLib;
 using SyncPatchOC2.Config;
 using SyncPatchOC2.Inspection;
 using SyncPatchOC2.Logging;
+using SyncPatchOC2.Diagnostics;
 using SyncPatchOC2.Net;
+using SyncPatchOC2.Safety;
 
 namespace SyncPatchOC2.Patch
 {
@@ -25,7 +27,8 @@ namespace SyncPatchOC2.Patch
             _harmony = new Harmony(PluginInfo.Guid);
         }
 
-        public void Install(PluginConfig config, RoleDetector role, GameBridge bridge, ChannelHub hub)
+        public void Install(PluginConfig config, RoleDetector role, GameBridge bridge, ChannelHub hub,
+                            CircuitBreaker circuit, DiagnosticCsv csv)
         {
             if (_installed)
             {
@@ -33,7 +36,7 @@ namespace SyncPatchOC2.Patch
             }
             try
             {
-                PatchRuntime.Initialise(_log, config, role, bridge, hub);
+                PatchRuntime.Initialise(_log, config, role, bridge, hub, circuit, csv);
                 _harmony.PatchAll(typeof(PatchManager).Assembly);
                 _installed = true;
                 _log.Info("补丁 hook 安装完成（PatchEnabled=true 生效）");
@@ -42,6 +45,7 @@ namespace SyncPatchOC2.Patch
             {
                 _installed = false;
                 _log.Warn("补丁 hook 安装失败，降级为只读：" + ex.GetType().Name + " " + ex.Message);
+                circuit.Record("patch.install", ex);
             }
         }
 

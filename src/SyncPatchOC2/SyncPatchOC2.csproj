@@ -42,6 +42,10 @@
       <HintPath>$(GameRoot)\Overcooked2_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameRoot)\Overcooked2_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameRoot)\Overcooked2_Data\Managed\Assembly-CSharp.dll</HintPath>
       <Private>false</Private>

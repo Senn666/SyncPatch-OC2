@@ -4,18 +4,23 @@ using Team17.Online;
 using Team17.Online.Multiplayer;
 using Team17.Online.Multiplayer.Messaging;
 using SyncPatchOC2.Config;
+using SyncPatchOC2.Diagnostics;
 using SyncPatchOC2.Inspection;
 using SyncPatchOC2.Logging;
+using SyncPatchOC2.Safety;
 using UnityEngine;
 
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// Example 通道收发中枢（A1/C2/B1/D1 定案落地）：
+    /// Example 通道收发中枢（A1/C2/B1/D1 定案 + 后续 A2/A3/A4/B2/B3 修订）：
     /// - payload 注册（Example 未被本体占用）
     /// - 双向 hello/ack 握手：主机维护就绪用户表、客机维护自身被 ack/converged 状态
+    /// - A2-1 心跳超时：主机清过期就绪用户、客机 ack/converged 失效并恢复原版
+    /// - A3-1 实体 ID 变更：本机握手表重置（不误清主机就绪表）
     /// - coord 上行 + 主机归属校验与物理对齐
     /// - converged 下行通知客机停止接受纠正（软切换）
+    /// - B2-1 seq/回显：客机算 RTT、主机按 seq 间隙统计丢包；CSV 落本地诊断
     /// 只走游戏既有通道，不发起任何外部连接。
     /// </summary>
     internal sealed class ChannelHub
@@ -26,14 +31,21 @@ namespace SyncPatchOC2.Net
         private readonly PluginConfig _config;
         private readonly RoleDetector _role;
         private readonly GameBridge _bridge;
+        private readonly DiagnosticCsv _csv;
+        private readonly CircuitBreaker _circuit;
 
+        // 主机侧：就绪用户 -> 最近心跳时刻
         private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _readyUsers =
+            new Dictionary<IOnlineMultiplayerSessionUserId, float>();
+        private readonly Dictionary<IOnlineMultiplayerSessionUserId, uint> _lastSeqByUser =
+            new Dictionary<IOnlineMultiplayerSessionUserId, uint>();
+        private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _convergeStart =
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
         private readonly HashSet<IOnlineMultiplayerSessionUserId> _convergedUsers =
             new HashSet<IOnlineMultiplayerSessionUserId>();
-        // 软切换收敛计数：连续 N 次偏差进入阈值才通知客机，避免抖动误判
-        private readonly System.Collections.Generic.Dictionary<IOnlineMultiplayerSessionUserId, int> _convergeStreak =
-            new System.Collections.Generic.Dictionary<IOnlineMultiplayerSessionUserId, int>();
+        // 软切换收敛计数：连续 N 次偏差进入阈值才通知客机
+        private readonly Dictionary<IOnlineMultiplayerSessionUserId, int> _convergeStreak =
+            new Dictionary<IOnlineMultiplayerSessionUserId, int>();
         private const int ConvergeRequiredStreak = 3;
 
         private readonly OrderedMessageReceivedCallback _serverCallback;
@@ -48,16 +60,25 @@ namespace SyncPatchOC2.Net
         private uint _localEntityId;
         private float _lastHelloTime;
         private float _lastCoordTime;
+        private float _lastAckTime;
+        private float _lastConvergedTime;
+        private uint _coordSeq;
+        private float _lastRtt;
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool Converged { get { return _converged; } }
+        public float LastRtt { get { return _lastRtt; } }
+        public uint LocalEntityId { get { return _localEntityId; } }
 
-        public ChannelHub(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge)
+        public ChannelHub(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
+                          DiagnosticCsv csv, CircuitBreaker circuit)
         {
             _log = log;
             _config = config;
             _role = role;
             _bridge = bridge;
+            _csv = csv;
+            _circuit = circuit;
             _serverCallback = OnServerMessage;
             _clientCallback = OnClientMessage;
         }
@@ -79,12 +100,14 @@ namespace SyncPatchOC2.Net
             {
                 SerialisationRegistry<MessageType>.RegisterMessageType(MessageType.Example, s_Payload);
                 _payloadRegistered = true;
-                _log.Info("Example 通道：payload 注册完成");
+                _log.Info("Example 通道：payload 注册完成（v" + SyncMessage.ProtocolVersion + "）");
+                _csv.Append(_role.LastRole, 0, "payload_registered", 0f, 0, 0f, "v" + SyncMessage.ProtocolVersion);
             }
             catch (Exception ex)
             {
                 _payloadRegistered = false;
                 _log.Warn("Example 通道：payload 注册失败 — " + ex.GetType().Name + " " + ex.Message);
+                _circuit.Record("payload.register", ex);
             }
         }
 
@@ -105,38 +128,106 @@ namespace SyncPatchOC2.Net
             {
                 _callbacksHooked = false;
                 _log.Warn("Example 通道：回调挂接失败 — " + ex.GetType().Name + " " + ex.Message);
+                _circuit.Record("callback.hook", ex);
             }
         }
 
         public void Shutdown()
         {
-            if (!_callbacksHooked)
-            {
-                return;
-            }
+            _callbacksHooked = false;
+            _payloadRegistered = false;
             try
             {
-                _bridge.UnregisterExampleCallback(true, _serverCallback);
-                _bridge.UnregisterExampleCallback(false, _clientCallback);
+                if (_bridge.Available)
+                {
+                    _bridge.UnregisterExampleCallback(true, _serverCallback);
+                    _bridge.UnregisterExampleCallback(false, _clientCallback);
+                }
             }
             catch (Exception ex)
             {
                 _log.Warn("Example 通道：回调卸载异常 — " + ex.GetType().Name);
+                _circuit.Record("callback.unhook", ex);
             }
-            _callbacksHooked = false;
-            _readyUsers.Clear();
-            _convergedUsers.Clear();
-            _convergeStreak.Clear();
+            ResetAll();
         }
 
-        /// <summary>客机每帧调用：节流发送 hello 与 coord。</summary>
-        public void TickClient(float now)
+        /// <summary>每帧调用（主机与客机都调）：熔断 Tick、主机 sweep、客机心跳超时检查与发包。</summary>
+        public void Tick(float now)
         {
-            if (!_config.HandshakeEnabled.Value || !_callbacksHooked || !_payloadRegistered || !_role.IsClient)
+            // 熔断 Tick 由 PatchRuntime 统一推进，此处只读取状态，避免双重计数。
+            if (_circuit.IsTripped)
             {
                 return;
             }
+            if (_role.IsServer)
+            {
+                SweepReadyUsers(now);
+            }
+            if (_role.IsClient)
+            {
+                CheckClientTimeouts(now);
+                TickClient(now);
+            }
+        }
 
+        /// <summary>A2-1 主机侧：清理超过心跳超时的就绪用户，避免幽灵 ack。</summary>
+        private void SweepReadyUsers(float now)
+        {
+            float timeout = Mathf.Max(1f, _config.HandshakeTimeoutSeconds.Value);
+            List<IOnlineMultiplayerSessionUserId> expired = null;
+            foreach (KeyValuePair<IOnlineMultiplayerSessionUserId, float> kv in _readyUsers)
+            {
+                if (now - kv.Value > timeout)
+                {
+                    if (expired == null)
+                    {
+                        expired = new List<IOnlineMultiplayerSessionUserId>();
+                    }
+                    expired.Add(kv.Key);
+                }
+            }
+            if (expired == null)
+            {
+                return;
+            }
+            for (int i = 0; i < expired.Count; i++)
+            {
+                IOnlineMultiplayerSessionUserId user = expired[i];
+                _readyUsers.Remove(user);
+                _lastSeqByUser.Remove(user);
+                _convergedUsers.Remove(user);
+                _convergeStreak.Remove(user);
+                _convergeStart.Remove(user);
+                _log.Info("[host] 心跳超时，移除就绪用户 " + SafeName(user));
+                _csv.Append("host", 0, "heartbeat_timeout", 0f, 0, 0f, SafeName(user));
+            }
+        }
+
+        /// <summary>A2-1 客机侧：心跳/收敛超时则整体回退原版，防止幽灵接管。</summary>
+        private void CheckClientTimeouts(float now)
+        {
+            float timeout = Mathf.Max(1f, _config.HandshakeTimeoutSeconds.Value);
+            if (_serverAcked && now - _lastAckTime > timeout)
+            {
+                _log.Warn("[client] 主机心跳超时，ack/converged 失效，恢复原版纠正");
+                _csv.Append("client", _localEntityId, "ack_timeout", 0f, _coordSeq, _lastRtt, "restore vanilla");
+                _serverAcked = false;
+                _converged = false;
+                _lastConvergedTime = 0f;
+                _lastHelloTime = 0f;
+            }
+            // converged 不单独超时：它由 ack 心跳统一兜底（ack 失效时上面已同时清 converged）。
+            // 单独超时会让正常心跳下的"生效中"反复掉回"未生效"。
+        }
+
+        /// <summary>客机每帧调用：节流发送 hello / heartbeat 与 coord。</summary>
+        private void TickClient(float now)
+        {
+            if (!_config.HandshakeEnabled.Value || !_callbacksHooked || !_payloadRegistered)
+            {
+                return;
+            }
             Client client = _bridge.GetClient();
             if (client == null)
             {
@@ -154,12 +245,11 @@ namespace SyncPatchOC2.Net
                 }
                 else
                 {
-                    client.SendMessageToServer(MessageType.Example, SyncMessage.Heartbeat(), true);
+                    client.SendMessageToServer(MessageType.Example, SyncMessage.Heartbeat(_coordSeq), true);
                 }
             }
 
-            // 客机权威必须持续上报坐标：converged 只表示"不再接受主机纠正"，不能停止上报，
-            // 否则主机侧刚体失去权威数据源会冻结。
+            // 客机权威必须持续上报坐标：converged 只表示"不再接受主机纠正"，不能停止上报
             if (_serverAcked && _localEntityId != 0)
             {
                 SendCoord(client, now);
@@ -168,7 +258,6 @@ namespace SyncPatchOC2.Net
 
         private void SendCoord(Client client, float now)
         {
-            // 节流：与握手间隔一致，避免每帧刷屏
             float interval = Mathf.Max(0.02f, _config.HandshakeIntervalSeconds.Value * 0.5f);
             if (now - _lastCoordTime < interval)
             {
@@ -184,65 +273,94 @@ namespace SyncPatchOC2.Net
             Rigidbody rb = chef.GetComponent<Rigidbody>();
             Vector3 pos = chef.transform.position;
             Vector3 vel = rb == null ? Vector3.zero : rb.velocity;
+
+            _coordSeq++;
+            float sentAt = Time.unscaledTime;
             client.SendMessageToServer(
                 MessageType.Example,
-                SyncMessage.Coord(_localEntityId, pos, vel, Time.time, Time.time), true);
-            _log.Debug("-> coord entity=" + _localEntityId + " pos=" + pos);
+                SyncMessage.Coord(_localEntityId, pos, vel, sentAt, sentAt, _coordSeq), true);
+            _log.Debug("-> coord entity=" + _localEntityId + " seq=" + _coordSeq + " pos=" + pos);
         }
 
-        /// <summary>设置本地玩家实体 ID（由 Patch 层通过 PlayerIDProvider 获得）。</summary>
+        /// <summary>A3-1：本地实体 ID 变化（换关 / 换房）时只重置本机握手状态。</summary>
+        public void OnLocalEntityChanged(uint newId, uint oldId)
+        {
+            _localEntityId = newId;
+            _serverAcked = false;
+            _converged = false;
+            _lastConvergedTime = 0f;
+            _lastAckTime = 0f;
+            _lastHelloTime = 0f;
+            _coordSeq = 0;
+            _lastRtt = 0f;
+            _log.Info("[client] 本地实体变更 " + oldId + " -> " + newId + "，重置本机握手状态");
+            _csv.Append("client", newId, "entity_changed", 0f, 0, 0f, "old=" + oldId);
+        }
+
         public void SetLocalEntityId(uint entityId)
         {
             _localEntityId = entityId;
         }
 
-        public uint LocalEntityId
-        {
-            get { return _localEntityId; }
-        }
-
         private void OnServerMessage(IOnlineMultiplayerSessionUserId fromUser, Serialisable message)
         {
-            SyncMessage msg = message as SyncMessage;
-            if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
+            try
             {
-                return;
+                SyncMessage msg = message as SyncMessage;
+                if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
+                {
+                    return;
+                }
+                switch (msg.Opcode)
+                {
+                    case SyncMessage.OpcodeHello:
+                        HandleServerHello(fromUser);
+                        break;
+                    case SyncMessage.OpcodeCoord:
+                        HandleServerCoord(fromUser, msg);
+                        break;
+                    case SyncMessage.OpcodeHeartbeat:
+                        HandleServerHeartbeat(fromUser, msg);
+                        break;
+                    default:
+                        break;
+                }
             }
-
-            switch (msg.Opcode)
+            catch (Exception ex)
             {
-                case SyncMessage.OpcodeHello:
-                    HandleServerHello(fromUser);
-                    break;
-                case SyncMessage.OpcodeCoord:
-                    HandleServerCoord(fromUser, msg);
-                    break;
-                case SyncMessage.OpcodeHeartbeat:
-                    TouchReady(fromUser);
-                    break;
-                default:
-                    break;
+                _log.Warn("[host] 消息处理异常：" + ex.GetType().Name + " " + ex.Message);
+                _circuit.Record("host.message", ex);
             }
         }
 
         private void OnClientMessage(IOnlineMultiplayerSessionUserId fromUser, Serialisable message)
         {
-            SyncMessage msg = message as SyncMessage;
-            if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
+            try
             {
-                return;
+                SyncMessage msg = message as SyncMessage;
+                if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
+                {
+                    return;
+                }
+                switch (msg.Opcode)
+                {
+                    case SyncMessage.OpcodeAck:
+                        HandleClientAck(msg);
+                        break;
+                    case SyncMessage.OpcodeConverged:
+                        HandleClientConverged(msg);
+                        break;
+                    case SyncMessage.OpcodeEcho:
+                        HandleClientEcho(msg);
+                        break;
+                    default:
+                        break;
+                }
             }
-
-            switch (msg.Opcode)
+            catch (Exception ex)
             {
-                case SyncMessage.OpcodeAck:
-                    HandleClientAck(msg);
-                    break;
-                case SyncMessage.OpcodeConverged:
-                    HandleClientConverged(msg);
-                    break;
-                default:
-                    break;
+                _log.Warn("[client] 消息处理异常：" + ex.GetType().Name + " " + ex.Message);
+                _circuit.Record("client.message", ex);
             }
         }
 
@@ -254,14 +372,14 @@ namespace SyncPatchOC2.Net
             }
             _readyUsers[fromUser] = Time.unscaledTime;
             _log.Info("[host] 收到 hello from " + SafeName(fromUser) + "，就绪用户数=" + _readyUsers.Count);
+            _csv.Append("host", 0, "hello", 0f, 0, 0f, SafeName(fromUser));
 
             Server server = _bridge.GetServer();
             if (server == null)
             {
                 return;
             }
-            // 回 ack：告知对方主机已装插件并接入通道
-            server.SendMessageToClient(fromUser, MessageType.Example, SyncMessage.Ack(0), true);
+            server.SendMessageToClient(fromUser, MessageType.Example, SyncMessage.Ack(0, 0), true);
             _log.Debug("[host] -> ack to " + SafeName(fromUser));
         }
 
@@ -274,53 +392,118 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 主机收到客机自报坐标：先做归属校验，再交给 Patch 层对齐刚体。
-        /// 归属判断仅用公开 API：server 侧 ServerUserSystem 的实体→用户映射（由 Patch 层注入回调）。
+        /// 主机收到客机心跳：刷新就绪时刻并回 ack。回包是 A2-1 客机 ack 超时的保鲜来源——
+        /// 没有它，客机会在 HandshakeTimeoutSeconds 后误判主机掉线、整体降级原版。
+        /// </summary>
+        private void HandleServerHeartbeat(IOnlineMultiplayerSessionUserId fromUser, SyncMessage msg)
+        {
+            TouchReady(fromUser);
+            Server server = _bridge.GetServer();
+            if (server == null || fromUser == null)
+            {
+                return;
+            }
+            uint lastSeq;
+            _lastSeqByUser.TryGetValue(fromUser, out lastSeq);
+            server.SendMessageToClient(fromUser, MessageType.Example,
+                SyncMessage.Ack(msg.EntityId, lastSeq), true);
+        }
+
+        /// <summary>
+        /// 主机收到客机自报坐标：先做归属校验，再对齐刚体。
+        /// 原版 BuildMessageForRecipient 从刚体读位置下发，因此其他玩家视角天然一致。
         /// </summary>
         private void HandleServerCoord(IOnlineMultiplayerSessionUserId fromUser, SyncMessage msg)
         {
             if (fromUser == null || !_readyUsers.ContainsKey(fromUser))
             {
-                // 未握手的客户端不发来的坐标不接收
                 return;
+            }
+            _readyUsers[fromUser] = Time.unscaledTime;
+
+            // B2-1 丢包统计：seq 间隙
+            uint lastSeq;
+            if (_lastSeqByUser.TryGetValue(fromUser, out lastSeq) && msg.Seq > lastSeq + 1)
+            {
+                uint lost = msg.Seq - lastSeq - 1;
+                _csv.Append("host", msg.EntityId, "packet_loss", 0f, msg.Seq, 0f, "lost=" + lost);
+            }
+            _lastSeqByUser[fromUser] = msg.Seq;
+
+            // B2-1 回显：把客机发包时刻原样带回，供其算 RTT
+            Server server = _bridge.GetServer();
+            if (server != null && msg.EchoTime > 0f)
+            {
+                server.SendMessageToClient(fromUser, MessageType.Example,
+                    SyncMessage.Echo(msg.Seq, msg.EchoTime), false);
             }
 
             bool owned = HostAuthority.IsOwner(msg.EntityId, fromUser);
             if (!owned)
             {
                 _log.Warn("[host] 拒绝 coord：实体归属不匹配 entity=" + msg.EntityId + " from=" + SafeName(fromUser));
+                _csv.Append("host", msg.EntityId, "coord_rejected", 0f, msg.Seq, 0f, SafeName(fromUser));
                 return;
             }
 
             float residual = HostAuthority.ApplyPosition(msg.EntityId, msg.Position, msg.Velocity, _config);
             if (residual < 0f)
             {
+                _csv.Append("host", msg.EntityId, "align_failed", 0f, msg.Seq, 0f, "entity missing");
                 return;
             }
+
+            // B3-1 residual 采样：复用 coord 节流节奏（约 2Hz），不记坐标绝对值
+            _csv.Append("host", msg.EntityId, "residual", residual, msg.Seq, 0f, "");
 
             if (!_convergedUsers.Contains(fromUser))
             {
                 float threshold = Mathf.Max(0.01f, _config.ConvergeThresholdMeters.Value);
+                float timeout = Mathf.Max(0.1f, _config.ConvergeTimeoutSeconds.Value);
+                float started;
+                if (!_convergeStart.TryGetValue(fromUser, out started))
+                {
+                    started = Time.unscaledTime;
+                    _convergeStart[fromUser] = started;
+                }
+
+                // ConvergeTimeoutSeconds 真正启用：超时未收敛则本轮只对齐物理、不发 converged，
+                // 客机保持原版纠正（因主机已对齐，纠正量接近 0，不会出现撕裂）。
+                if (Time.unscaledTime - started > timeout)
+                {
+                    if (!_convergeStreak.ContainsKey(fromUser))
+                    {
+                        _convergeStreak[fromUser] = -1; // -1 表示本轮放弃软切换
+                        _csv.Append("host", msg.EntityId, "converge_timeout", residual, msg.Seq, 0f, "keep vanilla correction");
+                    }
+                    return;
+                }
+
                 if (residual <= threshold)
                 {
                     int streak = 0;
                     _convergeStreak.TryGetValue(fromUser, out streak);
+                    if (streak < 0)
+                    {
+                        streak = 0;
+                    }
                     streak++;
                     _convergeStreak[fromUser] = streak;
                     if (streak >= ConvergeRequiredStreak)
                     {
                         _convergedUsers.Add(fromUser);
-                        Server server = _bridge.GetServer();
                         if (server != null)
                         {
-                            server.SendMessageToClient(fromUser, MessageType.Example, SyncMessage.Converged(msg.EntityId), true);
-                            _log.Info("[host] -> converged to " + SafeName(fromUser) + " entity=" + msg.EntityId + " streak=" + streak);
+                            server.SendMessageToClient(fromUser, MessageType.Example,
+                                SyncMessage.Converged(msg.EntityId, msg.Seq), true);
+                            _log.Info("[host] -> converged to " + SafeName(fromUser) +
+                                      " entity=" + msg.EntityId + " streak=" + streak);
+                            _csv.Append("host", msg.EntityId, "converged", residual, msg.Seq, 0f, SafeName(fromUser));
                         }
                     }
                 }
                 else
                 {
-                    // 偏差回到阈值外，重置收敛计数
                     _convergeStreak[fromUser] = 0;
                 }
             }
@@ -328,23 +511,66 @@ namespace SyncPatchOC2.Net
 
         private void HandleClientAck(SyncMessage msg)
         {
+            bool was = _serverAcked;
             _serverAcked = true;
-            _log.Info("[client] 收到主机 ack，握手完成");
+            _lastAckTime = Time.unscaledTime;
+            ApplyEcho(msg);
+            if (!was)
+            {
+                _log.Info("[client] 收到主机 ack，握手完成");
+                _csv.Append("client", _localEntityId, "ack", 0f, msg.LastSeq, _lastRtt, "handshake ok");
+            }
         }
 
         private void HandleClientConverged(SyncMessage msg)
         {
+            bool was = _converged;
             _converged = true;
-            _log.Info("[client] 收到 converged entity=" + msg.EntityId + "，软切换完成：停止接受纠正");
+            _lastConvergedTime = Time.unscaledTime;
+            _lastAckTime = Time.unscaledTime;
+            ApplyEcho(msg);
+            if (!was)
+            {
+                _log.Info("[client] 收到 converged entity=" + msg.EntityId + "，软切换完成：停止接受纠正");
+                _csv.Append("client", msg.EntityId, "converged", 0f, msg.LastSeq, _lastRtt, "soft handover");
+            }
+        }
+
+        /// <summary>B2-1：用主机回显的发包时刻算 RTT。</summary>
+        private void HandleClientEcho(SyncMessage msg)
+        {
+            ApplyEcho(msg);
+            _log.Debug("[client] echo rtt=" + _lastRtt.ToString("F3") + "s lastSeq=" + msg.LastSeq);
+        }
+
+        private void ApplyEcho(SyncMessage msg)
+        {
+            if (msg.EchoTime > 0f)
+            {
+                _lastRtt = Mathf.Max(0f, Time.unscaledTime - msg.EchoTime);
+            }
         }
 
         public void ResetHandshake()
         {
+            ResetAll();
+        }
+
+        private void ResetAll()
+        {
             _readyUsers.Clear();
+            _lastSeqByUser.Clear();
+            _convergeStart.Clear();
             _convergedUsers.Clear();
             _convergeStreak.Clear();
             _serverAcked = false;
             _converged = false;
+            _lastAckTime = 0f;
+            _lastConvergedTime = 0f;
+            _lastHelloTime = 0f;
+            _lastCoordTime = 0f;
+            _coordSeq = 0;
+            _lastRtt = 0f;
         }
 
         private static string SafeName(IOnlineMultiplayerSessionUserId user)

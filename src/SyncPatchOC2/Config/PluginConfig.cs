@@ -3,21 +3,25 @@ using BepInEx.Configuration;
 namespace SyncPatchOC2.Config
 {
     /// <summary>
-    /// 全部配置项。默认全部关闭 / 只读，符合"关闭时与原版一致"的验收标准。
-    /// 注释中的方案参数对应 2026-12-18 阶段 1 定案（档位③，A1/B1/C2/D1）。
+    /// 全部配置项。默认补丁关闭 / 徽标常驻，符合"关闭时与原版一致"的验收标准。
+    /// 注释中的方案参数对应 2026-12-18 阶段 1 定案（档位③，A1/B1/C2/D1）与后续 A/B/U 修订。
     /// </summary>
     internal sealed class PluginConfig
     {
         // A 总开关：补丁默认关闭
         public readonly ConfigEntry<bool> PatchEnabled;
 
-        // 只读诊断：默认开启，仅本地日志，不改游戏行为
+        // 只读诊断：默认开启，仅本地日志/CSV，不改游戏行为
         public readonly ConfigEntry<bool> DiagnosticsEnabled;
         public readonly ConfigEntry<bool> VerboseLog;
+        public readonly ConfigEntry<bool> CsvEnabled;
+        public readonly ConfigEntry<int> CsvMaxRows;
 
         // B/C 握手：Example 通道 hello/ack，未就绪保持原版行为
         public readonly ConfigEntry<bool> HandshakeEnabled;
         public readonly ConfigEntry<float> HandshakeIntervalSeconds;
+        public readonly ConfigEntry<float> HandshakeTimeoutSeconds;   // A2-1 心跳超时
+        public readonly ConfigEntry<float> EntityRescanSeconds;       // A3-1 实体 ID 重探测间隔
 
         // D1 软切换：偏差收敛到阈值内才通知客机停止接受纠正
         public readonly ConfigEntry<bool> SoftHandoverEnabled;
@@ -28,20 +32,40 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<float> MaxCorrectionSpeed;
         public readonly ConfigEntry<float> MaxSnapDistanceMeters;
 
+        // A4-1 熔断：窗口内连续异常超阈值则整体降级原版
+        public readonly ConfigEntry<int> CircuitMaxFailures;
+        public readonly ConfigEntry<float> CircuitWindowSeconds;
+
+        // U 状态徽标
+        public readonly ConfigEntry<int> HudFontSize;
+        public readonly ConfigEntry<float> HudBackgroundAlpha;   // 默认 0
+        public readonly ConfigEntry<float> HudOffsetX;
+        public readonly ConfigEntry<float> HudOffsetY;
+        public readonly ConfigEntry<bool> HudAlwaysShow;         // true=长显；false=状态变化显示3秒
+        public readonly ConfigEntry<float> HudChangeVisibleSeconds;
+
         public PluginConfig(ConfigFile file)
         {
             PatchEnabled = file.Bind("General", "PatchEnabled", false,
-                "主开关。false=完全不改同步行为（与原版一致）。");
+                "主开关。false=完全不改同步行为（与原版一致）；徽标仍显示未启用。");
 
             DiagnosticsEnabled = file.Bind("Diagnostics", "Enabled", true,
                 "只读诊断：角色 / 坐标 / 回弹事件落本地日志，不改游戏行为。");
             VerboseLog = file.Bind("Diagnostics", "VerboseLog", false,
                 "输出高频调试日志（可能很大，默认关闭）。");
+            CsvEnabled = file.Bind("Diagnostics", "CsvEnabled", true,
+                "结构化诊断 CSV（BepInEx/diagnostics.csv）。仅事件与偏差采样，不记坐标绝对值。");
+            CsvMaxRows = file.Bind("Diagnostics", "CsvMaxRows", 5000,
+                "CSV 最大行数，超出后覆盖写，避免无限增长。");
 
             HandshakeEnabled = file.Bind("Handshake", "Enabled", false,
                 "Example 通道 hello/ack 握手。未就绪的客机保持原版行为。");
             HandshakeIntervalSeconds = file.Bind("Handshake", "IntervalSeconds", 1f,
-                "hello/ack 心跳间隔（秒）。");
+                "hello/heartbeat/coord 的心跳间隔（秒）。");
+            HandshakeTimeoutSeconds = file.Bind("Handshake", "TimeoutSeconds", 3f,
+                "A2-1 心跳超时（秒）：主机侧清就绪用户、客机侧 ack/converged 失效并恢复原版。");
+            EntityRescanSeconds = file.Bind("Handshake", "EntityRescanSeconds", 1f,
+                "A3-1 本地 chef 实体 ID 重探测间隔（秒）；换关后换新 ID 会自动重置本机握手状态。");
 
             SoftHandoverEnabled = file.Bind("Handover", "SoftEnabled", true,
                 "软切换：主机物理对齐到自报坐标且偏差收敛后才通知客机停收纠正。");
@@ -54,6 +78,24 @@ namespace SyncPatchOC2.Config
                 "主机物理对齐的最大修正速度（米/秒），防瞬移。阶段 3 实测调参。");
             MaxSnapDistanceMeters = file.Bind("Safety", "MaxSnapDistanceMeters", 2.5f,
                 "超过该距离不做直接对齐，交给原版逻辑，防穿墙。阶段 3 实测调参。");
+
+            CircuitMaxFailures = file.Bind("Safety", "CircuitMaxFailures", 8,
+                "A4-1 熔断：窗口内异常次数达到该值则整体降级原版，所有 hook 放行。");
+            CircuitWindowSeconds = file.Bind("Safety", "CircuitWindowSeconds", 60f,
+                "A4-1 熔断统计窗口（秒）。窗口过后自动恢复。");
+
+            HudFontSize = file.Bind("StatusHud", "FontSize", 14,
+                "状态徽标字号。");
+            HudBackgroundAlpha = file.Bind("StatusHud", "BackgroundAlpha", 0f,
+                "状态徽标背景透明度 0–1；0=纯文字无底色。");
+            HudOffsetX = file.Bind("StatusHud", "OffsetX", 20f,
+                "状态徽标距左下角 X 偏移（像素）。");
+            HudOffsetY = file.Bind("StatusHud", "OffsetY", 20f,
+                "状态徽标距左下角 Y 偏移（像素）。");
+            HudAlwaysShow = file.Bind("StatusHud", "AlwaysShow", true,
+                "勾选=常驻显示；取消勾选=状态变化时显示数秒后消失。");
+            HudChangeVisibleSeconds = file.Bind("StatusHud", "ChangeVisibleSeconds", 3f,
+                "非长显模式下，状态变化后保持可见的秒数。");
         }
     }
 }

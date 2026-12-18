@@ -1,16 +1,18 @@
 using System;
 using Team17.Online.Multiplayer.Messaging;
 using SyncPatchOC2.Config;
+using SyncPatchOC2.Diagnostics;
 using SyncPatchOC2.Inspection;
 using SyncPatchOC2.Logging;
 using SyncPatchOC2.Net;
+using SyncPatchOC2.Safety;
 using UnityEngine;
 
 namespace SyncPatchOC2.Patch
 {
     /// <summary>
     /// 补丁运行时协调器：持有配置/日志/通道引用，向 Harmony patch 提供回调。
-    /// 所有入口都有开关与安全兜底，异常不外抛到游戏。
+    /// 所有入口都有开关、熔断与安全兜底，异常不外抛到游戏。
     /// </summary>
     internal static class PatchRuntime
     {
@@ -19,24 +21,51 @@ namespace SyncPatchOC2.Patch
         private static RoleDetector s_Role;
         private static GameBridge s_Bridge;
         private static ChannelHub s_Hub;
+        private static CircuitBreaker s_Circuit;
+        private static DiagnosticCsv s_Csv;
         private static bool s_Initialised;
         private static bool s_ChannelReady;
+        private static float s_LastEntityScan;
 
-        public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge, ChannelHub hub)
+        public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
+                                      ChannelHub hub, CircuitBreaker circuit, DiagnosticCsv csv)
         {
             s_Log = log;
             s_Config = config;
             s_Role = role;
             s_Bridge = bridge;
             s_Hub = hub;
-            HostAuthority.Initialise(log);
+            s_Circuit = circuit;
+            s_Csv = csv;
+            HostAuthority.Initialise(log, circuit);
             s_Initialised = true;
         }
 
-        /// <summary>
-        /// 插件 Awake 安装 patch 后调用：若 MultiplayerController 已存在（patch 安装晚于其 Awake），
-        /// 补一次通道接入，避免 postfix 不再触发导致通道接不上。
-        /// </summary>
+        /// <summary>熔断状态：供 UI 徽标读取，决定是否显示红色告警。</summary>
+        public static bool IsTripped
+        {
+            get { return s_Circuit != null && s_Circuit.IsTripped; }
+        }
+
+        /// <summary>补丁是否已安装（供 UI 徽标读取）。</summary>
+        public static bool IsInstalled { get { return s_Initialised; } }
+
+        /// <summary>Example 通道是否就绪（供 UI 徽标读取）。</summary>
+        public static bool IsChannelReady { get { return s_ChannelReady; } }
+
+        /// <summary>客机是否完成握手并收敛（供 UI 徽标读取）。</summary>
+        public static bool IsClientEffective
+        {
+            get { return s_Hub != null && s_Hub.ServerAcked && s_Hub.Converged; }
+        }
+
+        /// <summary>当前角色字符串（供 UI 徽标读取）。</summary>
+        public static string RoleName
+        {
+            get { return s_Role == null ? "unknown" : s_Role.LastRole; }
+        }
+
+        /// <summary>插件 Awake 安装 patch 后调用：若 MultiplayerController 已存在则补一次接入。</summary>
         public static void TryEnsureChannelReady()
         {
             if (!s_Initialised || !s_Config.PatchEnabled.Value)
@@ -52,14 +81,14 @@ namespace SyncPatchOC2.Patch
             }
             catch (Exception ex)
             {
-                s_Log.Debug("TryEnsureChannelReady 异常：" + ex.GetType().Name);
+                SafeRecord("try_ensure", ex);
             }
         }
 
         /// <summary>由 MultiplayerController.Awake postfix 触发：接入 Example 通道。</summary>
         public static void OnMultiplayerAwake()
         {
-            if (!s_Initialised || !s_Config.PatchEnabled.Value || s_ChannelReady)
+            if (!s_Initialised || !s_Config.PatchEnabled.Value || s_ChannelReady || s_Circuit.IsTripped)
             {
                 return;
             }
@@ -74,10 +103,11 @@ namespace SyncPatchOC2.Patch
             catch (Exception ex)
             {
                 s_Log.Warn("补丁运行时接入异常：" + ex.GetType().Name + " " + ex.Message);
+                SafeRecord("awake.init", ex);
             }
         }
 
-        /// <summary>客机每帧心跳：发 hello/heartbeat/coord，并探测本地实体 ID。</summary>
+        /// <summary>每帧：通道 Tick（A2 超时/熔断）+ A3-1 本地实体 ID 定期重探测。</summary>
         public static void Tick(float now)
         {
             if (!s_Initialised || !s_Config.PatchEnabled.Value || !s_Config.HandshakeEnabled.Value)
@@ -86,26 +116,55 @@ namespace SyncPatchOC2.Patch
             }
             try
             {
-                if (s_Role.IsClient && s_Hub.LocalEntityId == 0)
+                // 熔断窗口滑过恢复必须在通道 Tick 之前独立推进，
+                // 否则熔断后 hub.Tick 不再被调用 → _circuit.Tick 永不执行 → 永久卡死。
+                s_Circuit.Tick();
+                if (s_Circuit.IsTripped)
                 {
-                    uint id = DetectLocalEntityId();
-                    if (id != 0)
-                    {
-                        s_Hub.SetLocalEntityId(id);
-                        s_Log.Info("客机本地实体 ID=" + id);
-                    }
+                    return;
                 }
-                s_Hub.TickClient(now);
+                s_Hub.Tick(now);
+
+                float rescan = Mathf.Max(0.2f, s_Config.EntityRescanSeconds.Value);
+                if (now - s_LastEntityScan >= rescan)
+                {
+                    s_LastEntityScan = now;
+                    RescanLocalEntityId();
+                }
             }
             catch (Exception ex)
             {
-                s_Log.Debug("PatchRuntime.Tick 异常：" + ex.GetType().Name);
+                SafeRecord("tick", ex);
+            }
+        }
+
+        /// <summary>A3-1：重探测本地 chef 实体 ID。换关/换房后 ID 变化则只重置本机握手状态。</summary>
+        private static void RescanLocalEntityId()
+        {
+            if (!s_Role.IsClient)
+            {
+                return;
+            }
+            uint id = DetectLocalEntityId();
+            if (id == 0 || id == s_Hub.LocalEntityId)
+            {
+                return;
+            }
+            uint old = s_Hub.LocalEntityId;
+            if (old != 0)
+            {
+                s_Hub.OnLocalEntityChanged(id, old);
+            }
+            else
+            {
+                s_Hub.SetLocalEntityId(id);
+                s_Log.Info("客机本地实体 ID=" + id);
             }
         }
 
         /// <summary>
         /// RunCorrection prefix：返回 false 跳过原版纠正。
-        /// 仅已握手 + 已 converged 才跳过，且与目标实体匹配。
+        /// 仅已握手 + 已 converged + 无熔断才跳过，其余一律原版。
         /// </summary>
         public static bool ShouldRunCorrection(ClientChefSynchroniser instance)
         {
@@ -113,17 +172,20 @@ namespace SyncPatchOC2.Patch
             {
                 return true;
             }
+            if (s_Circuit.IsTripped)
+            {
+                return true; // A4-1 熔断：放行原版
+            }
             if (!s_Role.IsClient || !s_Hub.ServerAcked || !s_Hub.Converged)
             {
                 return true;
             }
+            // 软切换开关关闭时仍跳过纠正（保留配置以便回滚对照）
             if (!s_Config.SoftHandoverEnabled.Value)
             {
-                // 关闭软切换时仍跳过纠正（档位③客户端权威始终不回弹），保留配置以便回滚对照
                 return false;
             }
 
-            // 只对本机控制的实体跳过；其他玩家实体由原版 lerp 逻辑处理
             try
             {
                 uint entityId = GetEntityIdOf(instance);
@@ -134,7 +196,7 @@ namespace SyncPatchOC2.Patch
             }
             catch (Exception ex)
             {
-                s_Log.Debug("ShouldRunCorrection 异常：" + ex.GetType().Name);
+                SafeRecord("should_correct", ex);
             }
             return true;
         }
@@ -169,9 +231,21 @@ namespace SyncPatchOC2.Patch
             }
             catch (Exception ex)
             {
-                s_Log.Debug("DetectLocalEntityId 异常：" + ex.GetType().Name);
+                SafeRecord("entity_scan", ex);
             }
             return 0;
+        }
+
+        private static void SafeRecord(string source, Exception ex)
+        {
+            if (s_Circuit != null)
+            {
+                s_Circuit.Record(source, ex);
+            }
+            if (s_Log != null)
+            {
+                s_Log.Debug("异常（" + source + "）：" + ex.GetType().Name);
+            }
         }
 
         public static void Shutdown()

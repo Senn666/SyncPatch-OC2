@@ -29,12 +29,36 @@ dotnet build src/SyncPatchOC2/SyncPatchOC2.csproj
 | 引用 | 来源 |
 |---|---|
 | BepInEx / 0Harmony | `BepInEx/core/` |
-| UnityEngine / UnityEngine.CoreModule / UnityEngine.PhysicsModule / Assembly-CSharp | `Overcooked2_Data/Managed/` |
+| UnityEngine / CoreModule / PhysicsModule / IMGUIModule / Assembly-CSharp | `Overcooked2_Data/Managed/` |
 
 BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.dll` 内，无需单独引用。
 
+## 配置段一览
+
+生成于 `BepInEx/config/`（首次运行后可见）。补丁默认关闭、徽标常驻：
+
+| 段 | 关键项 | 默认 | 含义 |
+|---|---|---|---|
+| General | PatchEnabled | false | 主开关；关时行为与原版一致 |
+| Diagnostics | Enabled / VerboseLog / CsvEnabled / CsvMaxRows | true / false / true / 5000 | 本地日志与 CSV 诊断 |
+| Handshake | Enabled / IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | false / 1 / 3 / 1 | 握手、心跳超时、换关实体重探测 |
+| Handover | SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds | true / 0.2 / 2 | 软切换收敛阈值与超时 |
+| Safety | MaxCorrectionSpeed / MaxSnapDistanceMeters / CircuitMaxFailures / CircuitWindowSeconds | 6 / 2.5 / 8 / 60 | 对齐限速限距、熔断阈值 |
+| StatusHud | FontSize / BackgroundAlpha / OffsetX / OffsetY / AlwaysShow / ChangeVisibleSeconds | 14 / 0 / 20 / 20 / true / 3 | 左下角状态徽标 |
+
+## 状态徽标
+
+左下角 IMGUI 小字，始终显示：`SyncPatch` 白色前缀 + 状态词分色——
+黄=未启用（补丁关）、红=未生效（已启用但未握手/收敛，含熔断）、绿=生效中（握手+收敛完成）。
+`AlwaysShow=false` 时改为状态变化后显示数秒再隐藏。
+
+## 诊断 CSV
+
+`BepInEx/diagnostics.csv`：`time,role,entity,event,residual,seq,rtt,detail`。
+只记事件与偏差采样，不记坐标绝对值；超过 `CsvMaxRows` 覆盖重写。
+
 ## 当前阶段
 
-骨架阶段（阶段 2 起步）：入口、配置、日志、角色探测、Example 通道注册、Patch 调度框架已就位；
-**不安装任何改变同步行为的 hook**，配置 `PatchEnabled` 默认 `false`，游戏行为与原版一致。
-具体 hook 在阶段 3 依据 `local/reverse-notes.md` 填入（该文件不上传）。
+阶段 3 + 安全/诊断/UI 增强已实现：Example 通道双向握手、归属校验与物理对齐、软切换跳过回弹；
+心跳超时降级、换关实体重探测、错误熔断；CSV 诊断与 seq/RTT/丢包；状态徽标。
+**全部运行时行为待私人联机实测**（无第二设备）。协议版本 `ProtocolVersion=2`，旧版包直接丢弃。

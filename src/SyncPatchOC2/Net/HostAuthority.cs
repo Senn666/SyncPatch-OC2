@@ -4,6 +4,7 @@ using Team17.Online;
 using Team17.Online.Multiplayer.Messaging;
 using SyncPatchOC2.Config;
 using SyncPatchOC2.Logging;
+using SyncPatchOC2.Safety;
 using UnityEngine;
 
 namespace SyncPatchOC2.Net
@@ -20,10 +21,12 @@ namespace SyncPatchOC2.Net
 
         private static LogRouter s_Log;
         private static FieldInfo s_OwnerField;
+        private static CircuitBreaker s_Circuit;
 
-        public static void Initialise(LogRouter log)
+        public static void Initialise(LogRouter log, CircuitBreaker circuit)
         {
             s_Log = log;
+            s_Circuit = circuit;
             s_OwnerField = typeof(ServerChefSynchroniser).GetField("m_Owner", PrivateInstance);
             if (s_OwnerField == null && log != null)
             {
@@ -68,6 +71,10 @@ namespace SyncPatchOC2.Net
                 if (s_Log != null)
                 {
                     s_Log.Debug("归属校验异常：" + ex.GetType().Name);
+                }
+                if (s_Circuit != null)
+                {
+                    s_Circuit.Record("host.owner", ex);
                 }
                 return false;
             }
@@ -120,6 +127,10 @@ namespace SyncPatchOC2.Net
                 if (s_Log != null)
                 {
                     s_Log.Debug("物理对齐异常：" + ex.GetType().Name + " " + ex.Message);
+                }
+                if (s_Circuit != null)
+                {
+                    s_Circuit.Record("host.align", ex);
                 }
                 return -1f;
             }
