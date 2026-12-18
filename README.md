@@ -1,19 +1,21 @@
 # OC2 SyncPatch
 
-面向私人联机场景，检视并调整本地玩家坐标同步表现的 BepInEx 研究插件；独立实现，开源发布。
+面向私人联机场景的坐标同步机制研究插件：以客机自报坐标为权威，消除主机权威架构下客机本地回弹（rubber-banding）；独立实现，开源发布。
 
-> 当前状态：规划完成，源代码尚未开工。仓库先保持私有，全部完成并整理后再转公开。
+> 当前状态：规划完成，项目边界已调整（见 `docs/compliance.md`），源代码尚未开工。仓库先保持私有，全部完成并整理后再转公开。
+> **硬性前提：房间内所有玩家（含主机）均需安装本插件，且必须知情同意。** 未全员安装时同步结果不一致，不提供兼容保证。
 
 ## 范围
 
-- 目标现象：客机本地坐标回弹（rubber-banding）的只读诊断与表现层平滑。
+- 目标现象：主机权威架构下，客机移动已被网络延迟/丢包打断，主机仍以旧位置纠正客机，表现为“往前走一步又被拉回”。
+- 改造方向：玩家坐标的权威判定改由客机本地自报，经主机转发给其他玩家；**仅改坐标同步，不改分数、配方、工序、操作速度与物品判定**。
 - 运行形态：BepInEx 5 x86 插件，Windows PC，Steam 版 Overcooked! 2（Unity 2017.4.8f1 / Mono）。
-- 使用限制：仅限本地 / 私人联机研究；不接入公开匹配、排行榜或对战；不提供作弊、账号或额度功能；不发起任何网络请求。
-- 功能开关：默认关闭补丁，只在显式开启后改变本地表现；关闭时行为与原版一致。
+- 使用限制：仅限本地 / 私人联机研究；不接入公开匹配、排行榜或对战；不做作弊得分、账号、额度、时长；不内嵌游戏素材；不发起外部网络请求、远程配置或授权校验。
+- 功能开关：默认关闭补丁；只在显式开启后改变坐标同步行为；关闭时行为与原版一致。
 
 ## 目录
 
-- `docs/`：可公开的合规、诊断口径、FAQ 与同步数据流概览。
+- `docs/`：可公开的合规边界、诊断口径、FAQ 与同步数据流概览。
 - `local/`：仅本地的逆向笔记与环境记录，已通过 `.gitignore` 排除，**不上传 GitHub**。
 - `src/`：插件源码（阶段 2 起建立）。
 
@@ -24,7 +26,9 @@
 ## Disclaimer
 
 This project is an independent, non-commercial research implementation for private/local use.
-It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.
+It changes how player coordinates are synchronised and therefore requires every participant in the
+session to install the plugin and to consent to its use beforehand. Incomplete installation is not
+supported. It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.
 All game names, code, and assets remain the property of their respective copyright holders.
 Modifying the game client may violate the game's End User License Agreement; any account or
 compatibility risk is borne by the user. The plugin does not guarantee compatibility with public
