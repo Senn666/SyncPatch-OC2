@@ -377,6 +377,19 @@ namespace SyncPatchOC2.Net
             _log.Info("[host] 收到 hello from " + SafeName(fromUser) + "，就绪用户数=" + _readyUsers.Count);
             _csv.Append("host", 0, "hello", 0f, 0, 0f, SafeName(fromUser));
 
+            // 客机重新握手（换关/换房/重连后本地实体变化都会重新发 hello）：
+            // 必须清掉旧收敛记录，否则主机会因 _convergedUsers 仍含该用户而跳过收敛判定、
+            // 永不重发 converged → 客机永久停在"未生效"，主机却仍显示"生效中"。
+            bool hadConverged = _convergedUsers.Remove(fromUser);
+            _convergeStreak.Remove(fromUser);
+            _convergeStart.Remove(fromUser);
+            _lastSeqByUser.Remove(fromUser);
+            if (hadConverged)
+            {
+                _log.Info("[host] 客机重新握手，清除旧收敛状态 " + SafeName(fromUser));
+                _csv.Append("host", 0, "rehandshake", 0f, 0, 0f, SafeName(fromUser));
+            }
+
             Server server = _bridge.GetServer();
             if (server == null)
             {
@@ -444,7 +457,8 @@ namespace SyncPatchOC2.Net
             bool owned = HostAuthority.IsOwner(msg.EntityId, fromUser);
             if (!owned)
             {
-                _log.Warn("[host] 拒绝 coord：实体归属不匹配 entity=" + msg.EntityId + " from=" + SafeName(fromUser));
+                // 换关/切场景瞬间旧实体归属失效会持续拒绝，属过渡态噪声：只记 CSV，不逐包刷日志
+                _log.Debug("[host] 拒绝 coord：实体归属不匹配 entity=" + msg.EntityId + " from=" + SafeName(fromUser));
                 _csv.Append("host", msg.EntityId, "coord_rejected", 0f, msg.Seq, 0f, SafeName(fromUser));
                 return;
             }
@@ -578,7 +592,23 @@ namespace SyncPatchOC2.Net
 
         private static string SafeName(IOnlineMultiplayerSessionUserId user)
         {
-            return user == null ? "<null>" : (user.DisplayName ?? user.UniqueId.ToString());
+            if (user == null)
+            {
+                return "<null>";
+            }
+            string name = user.DisplayName;
+            if (!string.IsNullOrEmpty(name))
+            {
+                return name;
+            }
+            try
+            {
+                return user.UniqueId.ToString();
+            }
+            catch
+            {
+                return "<user>";
+            }
         }
     }
 }

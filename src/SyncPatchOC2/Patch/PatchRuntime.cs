@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using Team17.Online.Multiplayer.Messaging;
 using SyncPatchOC2.Config;
 using SyncPatchOC2.Diagnostics;
@@ -26,6 +27,10 @@ namespace SyncPatchOC2.Patch
         private static bool s_Initialised;
         private static bool s_ChannelReady;
         private static float s_LastEntityScan;
+        private static uint s_PendingEntityId;
+        private static float s_PendingSince;
+        private static FieldInfo s_LocalControlledField;
+        private static bool s_LocalFieldLookedUp;
 
         public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
                                       ChannelHub hub, CircuitBreaker circuit, DiagnosticCsv csv)
@@ -157,18 +162,31 @@ namespace SyncPatchOC2.Patch
             uint id = DetectLocalEntityId();
             if (id == 0 || id == s_Hub.LocalEntityId)
             {
+                s_PendingEntityId = 0;
                 return;
             }
             uint old = s_Hub.LocalEntityId;
-            if (old != 0)
+            if (old == 0)
             {
-                s_Hub.OnLocalEntityChanged(id, old);
-            }
-            else
-            {
+                s_PendingEntityId = 0;
                 s_Hub.SetLocalEntityId(id);
                 s_Log.Info("客机本地实体 ID=" + id);
+                return;
             }
+            // 换关瞬间候选可能抖动（先扫到非本地厨师）：要求同一候选连续稳定一个扫描周期才切换
+            if (id != s_PendingEntityId)
+            {
+                s_PendingEntityId = id;
+                s_PendingSince = Time.unscaledTime;
+                return;
+            }
+            float need = Mathf.Max(0.2f, s_Config.EntityRescanSeconds.Value);
+            if (Time.unscaledTime - s_PendingSince < need)
+            {
+                return;
+            }
+            s_PendingEntityId = 0;
+            s_Hub.OnLocalEntityChanged(id, old);
         }
 
         /// <summary>
@@ -219,7 +237,11 @@ namespace SyncPatchOC2.Patch
             return EntitySerialisationRegistry.GetId(instance.gameObject);
         }
 
-        /// <summary>枚举本地控制的 chef，取其实体 ID。</summary>
+        /// <summary>
+        /// 枚举本地控制的 chef，取其实体 ID。
+        /// 优先用 ClientChefSynchroniser.m_bLocallyControlled（游戏自己在 ChefSetup 里设定的权威标记），
+        /// 因为 PlayerIDProvider.m_player 在进关瞬间尚未赋值（默认值也算"本地"），会把主机/别人的厨师误判成本地。
+        /// </summary>
         private static uint DetectLocalEntityId()
         {
             try
@@ -229,20 +251,69 @@ namespace SyncPatchOC2.Patch
                 {
                     return 0;
                 }
+                uint fallback = 0;
                 for (int i = 0; i < providers.Count; i++)
                 {
                     PlayerIDProvider p = providers._items[i];
-                    if (p != null && p.IsLocallyControlled() && p.GetComponent<ClientChefSynchroniser>() != null)
+                    if (p == null)
                     {
-                        return EntitySerialisationRegistry.GetId(p.gameObject);
+                        continue;
+                    }
+                    ClientChefSynchroniser sync = p.GetComponent<ClientChefSynchroniser>();
+                    if (sync == null)
+                    {
+                        continue;
+                    }
+                    if (TryGetMarkedLocal(sync, out bool marked))
+                    {
+                        if (marked)
+                        {
+                            uint markedId = EntitySerialisationRegistry.GetId(p.gameObject);
+                            if (markedId != 0)
+                            {
+                                return markedId;
+                            }
+                        }
+                        continue;
+                    }
+                    if (fallback == 0 && p.IsLocallyControlled())
+                    {
+                        fallback = EntitySerialisationRegistry.GetId(p.gameObject);
                     }
                 }
+                // 字段可用但没有任何"本地"标记（尚未 ChefSetup 完）：返回 0 保持旧状态，不误切换
+                return s_LocalControlledField != null ? 0 : fallback;
             }
             catch (Exception ex)
             {
                 SafeRecord("entity_scan", ex);
             }
             return 0;
+        }
+
+        private static bool TryGetMarkedLocal(ClientChefSynchroniser sync, out bool isLocal)
+        {
+            isLocal = false;
+            if (!s_LocalFieldLookedUp)
+            {
+                s_LocalFieldLookedUp = true;
+                s_LocalControlledField = typeof(ClientChefSynchroniser)
+                    .GetField("m_bLocallyControlled", BindingFlags.Instance | BindingFlags.NonPublic);
+            }
+            if (s_LocalControlledField == null)
+            {
+                return false;
+            }
+            try
+            {
+                isLocal = (bool)s_LocalControlledField.GetValue(sync);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("local_flag", ex);
+                return false;
+            }
         }
 
         private static void SafeRecord(string source, Exception ex)
