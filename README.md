@@ -2,8 +2,8 @@
 
 面向私人联机场景的坐标同步机制研究插件：以客机自报坐标为权威，消除主机权威架构下客机本地回弹（rubber-banding）；独立实现，开源发布。
 
-> 当前状态：规划完成，项目边界已调整（见 `docs/compliance.md`），源代码尚未开工。仓库先保持私有，全部完成并整理后再转公开。
-> **硬性前提：房间内所有玩家（含主机）均需安装本插件，且必须知情同意。** 未全员安装时同步结果不一致，不提供兼容保证。
+> 当前状态：阶段 0 逆向摸底完成，阶段 1 架构定案，源码骨架搭建中。仓库先保持私有，全部完成并整理后再转公开。
+> **安装要求：主机必须安装（权威切换发生在主机侧）；客机自愿安装，谁装谁受益。** 未安装的客机保持原版同步行为，但看到的他人位置与已安装者一致。主机未安装时插件不会启用，房间退回原版行为。
 
 ## 范围
 
@@ -17,18 +17,19 @@
 
 - `docs/`：可公开的合规边界、诊断口径、FAQ 与同步数据流概览。
 - `local/`：仅本地的逆向笔记与环境记录，已通过 `.gitignore` 排除，**不上传 GitHub**。
-- `src/`：插件源码（阶段 2 起建立）。
+- `src/`：插件源码。
 
 ## 构建
 
-源码与构建说明将在插件骨架完成后补齐。编译基线：net35 + `Microsoft.NETFramework.ReferenceAssemblies` 1.0.3，Unity 程序集引用 `<Private>false</Private>`。
+源码与构建说明见 `src/SyncPatchOC2/README.md`。编译基线：net35 + `Microsoft.NETFramework.ReferenceAssemblies` 1.0.3，Unity 程序集引用 `<Private>false</Private>`。
 
 ## Disclaimer
 
 This project is an independent, non-commercial research implementation for private/local use.
-It changes how player coordinates are synchronised and therefore requires every participant in the
-session to install the plugin and to consent to its use beforehand. Incomplete installation is not
-supported. It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.
+It changes how player coordinates are synchronised. The host must install the plugin; client
+installation is optional — clients without it keep vanilla synchronisation for their own chef but
+still see consistent positions from other players. Participants should be informed about the change.
+It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.
 All game names, code, and assets remain the property of their respective copyright holders.
 Modifying the game client may violate the game's End User License Agreement; any account or
 compatibility risk is borne by the user. The plugin does not guarantee compatibility with public
