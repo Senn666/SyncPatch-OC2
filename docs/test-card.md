@@ -106,3 +106,16 @@
 
 归档清单（每轮）：`host.csv`、`client.csv`、`host-log.txt`、`client-log.txt`、`result.md`。
 对外分享前把 `detail` 列里的玩家名替换为 P1/P2（无需分享原文件，结论与指标足够）。
+
+## 附录 A：T4 延迟注入（clumsy，免费开源）
+
+1. 下载 clumsy（GitHub 项目 `jagt/clumsy`）的 release zip，解压后**以管理员身份运行**（依赖 WinDivert 驱动，杀软拦截时放行）。
+2. 只勾选 **Lag**；`Jitter`、`Drop`、`Duplicate`、`Throttle` 全部不勾、填 0。
+3. **Filter** 一栏限定只影响这台机与对方之间的包：
+   - 两机同一局域网、直连时：`udp and (ip.SrcAddr == <对方IP> or ip.DstAddr == <对方IP>)`
+   - 不确定是否走 Steam 中继时：直接填 `udp`（只影响本机 UDP，测完立刻取消勾选，别长开）。
+4. **校准**：clumsy 会让收发两个方向都变慢，CSV 的 `rtt` 大约 = 原基线 + 2 × Lag。
+   先跑 1 分钟拿基线（正常 <20ms），要打到 100 / 150 / 200ms，就取 Lag ≈（目标 − 基线）÷ 2，
+   例如基线 10ms → Lag 填 45 / 70 / 95。最终以 CSV 里 `rtt` 的 p50 实值为准，不必精确。
+5. 每档 5 分钟，只记录 `residual` 与 `rtt`；测完取消勾选 Lag。
+   若出现 `ack_timeout` / 频繁 `packet_loss`，先确认没误勾 Drop，再看数值是否合理。
