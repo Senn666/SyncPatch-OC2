@@ -40,7 +40,7 @@ namespace SyncPatchOC2.Patch
                 _harmony.PatchAll(typeof(PatchManager).Assembly);
                 InteractionProbePatcher.Install(_harmony, _log);
                 _installed = true;
-                _log.Info("补丁 hook 安装完成（PatchEnabled=true 生效）");
+                _log.Info("补丁 hook 安装完成（常驻；由 PatchEnabled 控制是否生效，运行中可切换）");
             }
             catch (Exception ex)
             {

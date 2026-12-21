@@ -39,7 +39,7 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 | 段 | 关键项 | 默认 | 含义 |
 |---|---|---|---|
-| General | PatchEnabled | false | 主开关；关时行为与原版一致 |
+| General | PatchEnabled | false | 主开关；关时行为与原版一致；运行中切换即时生效 |
 | Diagnostics | Enabled / VerboseLog / CsvEnabled / CsvMaxRows | true / false / true / 5000 | 本地日志与 CSV 诊断 |
 | Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | hello/heartbeat 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
 | Coord | SendHz | 10 | 坐标 + 朝向持续上报频率（Hz，夹在 2–30）；事件瞬间补发不受此限 |
@@ -58,8 +58,10 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 两侧同步回到"未生效"、重新收敛后一起转绿；不会出现客机"未生效"而主机仍"生效中"。
 `AlwaysShow=false` 时改为状态变化后显示数秒再隐藏。
 
-> 配置**不是热更新**：BepInEx 5 不监听 cfg 文件，hook 只在插件启动时安装一次。
-> 改 `PatchEnabled` 等配置后必须**重启游戏**（两机都要）；运行中改值会在日志提示需重启。
+> 配置生效方式：hook 随插件加载**常驻安装**，所有回调按开关放行原版。
+> 用配置管理器（F1 面板）修改 `PatchEnabled` **运行中即时生效**，无需重启：打开时重置握手并补接通道，
+> 关闭时立即放行原版并清理视觉偏移；`[FallbackSmooth] Enabled` 与其余数值项（字号、透明度、SendHz、心跳等）同样即时生效。
+> 若直接编辑磁盘上的 `.cfg` 文件，BepInEx 5 不监听文件变化，仍需**重启游戏**后才会读到新值。
 
 ## 诊断 CSV
 

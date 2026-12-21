@@ -372,6 +372,11 @@ namespace SyncPatchOC2.Net
         {
             try
             {
+                // 运行中关闭主开关后回调仍挂着：统一在此放行，避免继续改游戏状态。
+                if (_config == null || !_config.PatchEnabled.Value)
+                {
+                    return;
+                }
                 SyncMessage msg = message as SyncMessage;
                 if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
                 {
@@ -403,6 +408,10 @@ namespace SyncPatchOC2.Net
         {
             try
             {
+                if (_config == null || !_config.PatchEnabled.Value)
+                {
+                    return;
+                }
                 SyncMessage msg = message as SyncMessage;
                 if (msg == null || msg.Version != SyncMessage.ProtocolVersion)
                 {

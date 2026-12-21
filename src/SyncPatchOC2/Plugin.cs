@@ -12,9 +12,11 @@ using UnityEngine;
 namespace SyncPatchOC2
 {
     /// <summary>
-    /// 插件入口。默认 PatchEnabled=false → 只初始化运行时对象，不安装任何 hook，游戏行为与原版一致；
-    /// 状态徽标始终显示（未启用=黄），用于一眼确认插件已加载。
-    /// 开启后：安装 Awake postfix 接入 Example 通道，客机软切换跳过纠正；熔断触发时全部放行原版。
+    /// 插件入口。hook 随插件加载常驻安装；是否实际接管由 PatchEnabled 决定
+    /// （默认 false → 所有回调放行原版，游戏行为与原版一致；状态徽标显示黄色未启用）。
+    /// 运行中通过配置管理器切换 PatchEnabled 即时生效：打开时重置握手并补一次通道接入，
+    /// 关闭时立即放行原版并清理视觉偏移，无需重启游戏。
+    /// 开启后：Awake postfix 接入 Example 通道，客机软切换跳过纠正；熔断触发时全部放行原版。
     /// </summary>
     [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
     public sealed class SyncPatchPlugin : BaseUnityPlugin
@@ -29,7 +31,7 @@ namespace SyncPatchOC2
         private PatchManager _patches;
         private StatusHud _hud;
         private bool _ready;
-        private bool _warnedRestart;
+        private bool _lastPatchEnabled;
 
         private void Awake()
         {
@@ -46,16 +48,17 @@ namespace SyncPatchOC2
             _log.Raw("[SyncPatchOC2] v" + PluginInfo.Version + " 已加载");
             _ready = true;
 
-            // 仅开关开启时装 hook；关闭时完全不触碰游戏同步路径。
-            if (_config.PatchEnabled.Value)
+            // hook 常驻安装（回调内统一检查 PatchEnabled）；关闭时只放行原版，不触碰游戏同步路径。
+            _patches.Install(_config, _role, _bridge, _hub, _circuit, _csv);
+            _lastPatchEnabled = _config.PatchEnabled.Value;
+            if (_lastPatchEnabled)
             {
-                _patches.Install(_config, _role, _bridge, _hub, _circuit, _csv);
                 PatchRuntime.TryEnsureChannelReady();
                 _log.Warn("补丁开关已开启（PatchEnabled=true）");
             }
             else
             {
-                _log.Info("补丁开关关闭：行为与原版一致；仅只读诊断与状态徽标可用");
+                _log.Info("补丁开关关闭：hook 已就绪但全部回调放行原版；徽标显示未启用，可在配置管理器开启即时生效");
             }
         }
 
@@ -71,14 +74,23 @@ namespace SyncPatchOC2
                 _role.RefreshThrottled();
             }
 
-            if (_config.PatchEnabled.Value && !PatchRuntime.IsInstalled && !_warnedRestart)
+            bool enabled = _config.PatchEnabled.Value;
+            if (enabled != _lastPatchEnabled)
             {
-                // BepInEx 5 不监听 cfg 文件；即使在运行中被改值，hook 也只在启动时安装一次。
-                _warnedRestart = true;
-                _log.Warn("运行中打开 PatchEnabled：hook 仅在启动时安装，本次不生效，请重启游戏");
+                _lastPatchEnabled = enabled;
+                if (enabled)
+                {
+                    _log.Warn("运行中打开 PatchEnabled：即时生效（无需重启）");
+                    PatchRuntime.OnPatchEnabled();
+                }
+                else
+                {
+                    _log.Info("运行中关闭 PatchEnabled：立即放行原版行为");
+                    PatchRuntime.OnPatchDisabled();
+                }
             }
 
-            if (_config.PatchEnabled.Value)
+            if (enabled)
             {
                 PatchRuntime.Tick(Time.unscaledTime);
             }

@@ -58,7 +58,7 @@ namespace SyncPatchOC2.Config
         public PluginConfig(ConfigFile file)
         {
             PatchEnabled = file.Bind("General", "PatchEnabled", false,
-                "主开关。false=完全不改同步行为（与原版一致）；徽标仍显示未启用。");
+                "主开关。false=不改同步行为（与原版一致）；徽标仍显示未启用。运行中切换即时生效（无需重启）。");
 
             DiagnosticsEnabled = file.Bind("Diagnostics", "Enabled", true,
                 "只读诊断：角色 / 坐标 / 回弹事件落本地日志，不改游戏行为。");

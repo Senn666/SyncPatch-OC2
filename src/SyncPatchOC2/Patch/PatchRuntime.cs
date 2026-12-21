@@ -124,6 +124,55 @@ namespace SyncPatchOC2.Patch
             }
         }
 
+        /// <summary>
+        /// 运行中打开 PatchEnabled：重置旧握手状态，并按需补一次通道接入（已进多人则立即连上；
+        /// 尚未进多人则等 MultiplayerController.Awake postfix 接入）。
+        /// </summary>
+        public static void OnPatchEnabled()
+        {
+            if (!s_Initialised)
+            {
+                return;
+            }
+            try
+            {
+                if (s_Hub != null)
+                {
+                    s_Hub.ResetHandshake();
+                }
+                TryEnsureChannelReady();
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("switch.on", ex);
+            }
+        }
+
+        /// <summary>
+        /// 运行中关闭 PatchEnabled：清空握手状态、还原/清理视觉偏移与未配对探针；
+        /// 其余回调各自检查开关放行原版。
+        /// </summary>
+        public static void OnPatchDisabled()
+        {
+            if (!s_Initialised)
+            {
+                return;
+            }
+            try
+            {
+                if (s_Hub != null)
+                {
+                    s_Hub.ResetHandshake();
+                }
+                VisualFallbackSmoother.ResetOnDisable();
+                InteractionProbe.ClearPending();
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("switch.off", ex);
+            }
+        }
+
         /// <summary>每帧：通道 Tick（A2 超时/熔断）+ A3-1 本地实体 ID 定期重探测。</summary>
         public static void Tick(float now)
         {

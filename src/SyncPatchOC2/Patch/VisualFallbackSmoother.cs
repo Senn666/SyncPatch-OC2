@@ -73,9 +73,26 @@ namespace SyncPatchOC2.Patch
             s_LocalControlledField = typeof(ClientChefSynchroniser)
                 .GetField("m_bLocallyControlled", BindingFlags.Instance | BindingFlags.NonPublic);
             s_Initialised = true;
-            if (config != null && config.FallbackSmoothEnabled.Value)
+            // 始终订阅相机回调（回调内 ShouldRun 检查开关）；这样运行中把开关从关改到开也能即时生效。
+            SubscribeCamera();
+        }
+
+        /// <summary>运行中关闭主开关时调用：立即还原并清空所有视觉偏移，不解除相机订阅。</summary>
+        public static void ResetOnDisable()
+        {
+            if (!s_Initialised)
             {
-                SubscribeCamera();
+                return;
+            }
+            try
+            {
+                RestoreAllApplied();
+                ClearAll();
+                s_LoggedActive = false;
+            }
+            catch
+            {
+                // 清理异常不抛出
             }
         }
 
@@ -92,6 +109,7 @@ namespace SyncPatchOC2.Patch
             UnsubscribeCamera();
             s_Tracks.Clear();
             s_Samples.Clear();
+            s_LoggedActive = false;
             s_Initialised = false;
         }
 

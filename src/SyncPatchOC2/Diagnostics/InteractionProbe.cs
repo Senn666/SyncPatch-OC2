@@ -68,6 +68,14 @@ namespace SyncPatchOC2.Diagnostics
             s_Initialised = false;
         }
 
+        /// <summary>运行中关闭主开关时调用：丢弃未配对记录，避免重新开启后被误判超时。</summary>
+        public static void ClearPending()
+        {
+            s_Pending.Clear();
+            s_HostPending.Clear();
+            s_LastSweep = 0f;
+        }
+
         private static bool Active()
         {
             return s_Initialised && s_Config != null && s_Csv != null &&
