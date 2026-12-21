@@ -27,4 +27,4 @@ It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost 
 All game names, code, and assets remain the property of their respective copyright holders.
 Modifying the game client may violate the game's End User License Agreement; any account or
 compatibility risk is borne by the user. The plugin does not guarantee compatibility with public
-multiplayer lobbies and must not be used in ranked or competitive play.
+multiplayer lobbies.
