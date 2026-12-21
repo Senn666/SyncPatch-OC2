@@ -13,12 +13,6 @@
 - 使用限制：仅限本地 / 私人联机研究；不接入公开匹配、排行榜或对战；不做作弊得分、账号、额度、时长；不内嵌游戏素材；不发起外部网络请求、远程配置或授权校验。
 - 功能开关：默认关闭补丁；只在显式开启后改变坐标同步行为；关闭时行为与原版一致。
 
-## 目录
-
-- `docs/`：可公开的合规边界、诊断口径、FAQ、同步数据流概览、路线图备选（`roadmap.md`）与两机实测测试卡（`test-card.md`）。
-- `local/`：仅本地的逆向笔记与环境记录，已通过 `.gitignore` 排除，**不上传 GitHub**。
-- `src/`：插件源码。
-
 ## 构建
 
 源码与构建说明见 `src/SyncPatchOC2/README.md`。编译基线：net35 + `Microsoft.NETFramework.ReferenceAssemblies` 1.0.3，Unity 程序集引用 `<Private>false</Private>`。
