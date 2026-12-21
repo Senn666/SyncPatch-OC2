@@ -9,7 +9,7 @@ namespace SyncPatchOC2.Net
 {
     /// <summary>
     /// 对游戏内部对象的反射封装。所有反射点集中于此，失败即降级（返回 false / null），不抛到游戏。
-    /// 签名依据 local/reverse-notes.md（阶段 0/1 静态检视），不编造。
+    /// 签名依据阶段 0/1 静态分析，不编造。
     /// </summary>
     internal sealed class GameBridge
     {

@@ -66,10 +66,10 @@ namespace SyncPatchOC2.Config
             CsvMaxRows = file.Bind("Diagnostics", "CsvMaxRows", 5000,
                 "CSV 最大行数，超出后覆盖写，避免无限增长。");
             ProbeEnabled = file.Bind("Probe", "Enabled", true,
-                "B1 只读交互逻辑延迟探针：CSV 记录 probe_client（按键到客机状态机生效）与 probe_host（主机处理耗时）。只观察，不改行为。");
+                "只读交互逻辑延迟探针：CSV 记录 probe_client（按键到客机状态机生效）与 probe_host（主机处理耗时）。只观察，不改行为。");
 
             FallbackSmoothEnabled = file.Bind("FallbackSmooth", "Enabled", false,
-                "§11 降级兜底平滑（默认关闭）：仅客机未握手/未收敛时，渲染期临时偏移 Chef 子物体掩盖回弹；不写物理/速度/位置记录，主机不启用。");
+                "降级兜底平滑（默认关闭）：仅客机未握手/未收敛时，渲染期临时偏移 Chef 子物体掩盖回弹；不写物理/速度/位置记录，主机不启用。");
             FallbackMaxOffsetMeters = file.Bind("FallbackSmooth", "MaxOffsetMeters", 0.38f,
                 "兜底平滑最大视觉偏移（米），夹在 0.05–0.65；默认 0.38。");
             FallbackHalfLifeMs = file.Bind("FallbackSmooth", "HalfLifeMs", 36f,

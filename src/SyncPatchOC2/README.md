@@ -12,10 +12,10 @@
 ```bash
 # 方式 A：命令行参数
 dotnet build src/SyncPatchOC2/SyncPatchOC2.csproj \
-  -p:GameRoot="D:/GAME/Steam/steamapps/common/Overcooked! 2"
+  -p:GameRoot="<Steam 库>/steamapps/common/Overcooked! 2"
 
 # 方式 B：环境变量
-export OC2_SYNCPATCH_GAMEROOT="D:/GAME/Steam/steamapps/common/Overcooked! 2"
+export OC2_SYNCPATCH_GAMEROOT="<Steam 库>/steamapps/common/Overcooked! 2"
 dotnet build src/SyncPatchOC2/SyncPatchOC2.csproj
 ```
 
@@ -44,8 +44,8 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 | Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
 | Handover | SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds | true / 0.2 / 2 | 软切换收敛阈值与超时 |
 | Safety | MaxCorrectionSpeed / MaxSnapDistanceMeters / CircuitMaxFailures / CircuitWindowSeconds | 6 / 2.5 / 8 / 60 | 对齐限速限距、熔断阈值 |
-| Probe | Enabled | true | B1 只读交互逻辑延迟探针（写 CSV，不改行为） |
-| FallbackSmooth | Enabled / MaxOffsetMeters / HalfLifeMs | false / 0.38 / 36 | §11 降级兜底表现层平滑（默认关闭） |
+| Probe | Enabled | true | 只读交互逻辑延迟探针（写 CSV，不改行为） |
+| FallbackSmooth | Enabled / MaxOffsetMeters / HalfLifeMs | false / 0.38 / 36 | 降级兜底表现层平滑（默认关闭） |
 | StatusHud | FontSize / BackgroundAlpha / OffsetX / OffsetY / AlwaysShow / ChangeVisibleSeconds | 14 / 0 / 20 / 20 / true / 3 | 左下角状态徽标 |
 
 ## 状态徽标
@@ -65,7 +65,7 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 `BepInEx/diagnostics.csv`：`time,role,entity,event,residual,seq,rtt,detail`。
 只记事件与偏差采样，不记坐标绝对值；超过 `CsvMaxRows` 覆盖重写。
 
-## B1 交互逻辑延迟探针（只读）
+## 交互逻辑延迟探针（只读）
 
 - 口径：按键 → 客机状态机真正生效（逻辑延迟，不是动画/画面延迟）。
 - 客机 CSV 事件 `probe_client`：detail=`action=...;total_ms=...`（未配对超时写 `result=timeout`）。
@@ -74,7 +74,7 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 - 主机与客机时钟不同源，两侧各自记本地毫秒；用 `total_ms - proc_ms` 估算网络+排队部分。
 - 纯只读观察，不修改任何参数、返回值或游戏状态；`[Probe] Enabled=false` 或关 CSV 即停止记录。
 
-## §11 降级兜底表现层平滑（默认关闭）
+## 降级兜底表现层平滑（默认关闭）
 
 - 触发：`FallbackSmooth.Enabled=true` 且本机为客机、**当前未生效**（未握手 / 未收敛）；主机永不启用。
 - 做法：FixedUpdate 前后只读差分检测纠正跳跃 → 误差按半衰期衰减、限幅 0.38m；
@@ -86,7 +86,7 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 ## 当前阶段
 
-阶段 3 + 安全/诊断/UI 增强 + B1 交互逻辑延迟探针 + §11 降级兜底平滑已实现：Example 通道双向握手、
+阶段 3 + 安全/诊断/UI 增强 + 交互逻辑延迟探针 + 降级兜底平滑已实现：Example 通道双向握手、
 归属校验与物理对齐、软切换跳过回弹；心跳超时降级、换关实体重探测、错误熔断；
 CSV 诊断与 seq/RTT/丢包、交互延迟探针；状态徽标；降级期可选表现层兜底（默认关闭）。
 **全部运行时行为待私人联机实测**（无第二设备）。协议版本 `ProtocolVersion=2`，旧版包直接丢弃。

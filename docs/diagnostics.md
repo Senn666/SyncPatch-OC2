@@ -34,17 +34,17 @@
 | `heartbeat_timeout` | 主机 | 客机心跳超时，移除就绪用户 |
 | `ack_timeout` | 客机 | 主机 ack 超时，恢复原版纠正 |
 | `entity_changed` | 客机 | 本地实体 ID 变化（换关/换房） |
-| `probe_client` | 客机 | B1 交互逻辑延迟：按键到客机状态机生效，detail=`action=...;total_ms=...`（未配对超时 `result=timeout`） |
-| `probe_host` | 主机 | B1：主机处理交互事件耗时，detail=`action=...;proc_ms=...` |
+| `probe_client` | 客机 | 交互逻辑延迟：按键到客机状态机生效，detail=`action=...;total_ms=...`（未配对超时 `result=timeout`） |
+| `probe_host` | 主机 | 主机处理交互事件耗时，detail=`action=...;proc_ms=...` |
 
-## B1 交互逻辑延迟探针
+## 交互逻辑延迟探针
 
 - 目标动作：`PickUp` / `Place` / `Take` / `Interact` / `TriggerInteract` / `Throw`。
 - 口径是**逻辑延迟**（客机状态机接受新状态的时刻），不是动画或画面延迟。
 - 主机与客机时钟不同源：两侧各自记录本地毫秒，分析时以 `total_ms - proc_ms` 估算网络与排队部分。
 - 只读观察，不改参数、返回值或游戏状态；配置段 `[Probe] Enabled`，并受 `Diagnostics.Enabled` / `CsvEnabled` 约束。
 
-## §11 降级兜底表现层平滑
+## 降级兜底表现层平滑
 
 - 默认关闭（`[FallbackSmooth] Enabled=false`），仅客机未握手/未收敛时起作用，主机不启用。
 - 仅渲染期临时偏移角色模型子物体并在渲染后立即还原，不写物理、速度或位置记录；不影响状态徽标判定。

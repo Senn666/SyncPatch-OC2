@@ -65,8 +65,8 @@
 | `heartbeat_timeout` | 主机 | 客机心跳超时（detail=玩家名） | 正常对局 0 | >0 且无断网操作 = 误判掉线 |
 | `ack_timeout` | 客机 | 主机 ack 超时，恢复原版（detail=restore vanilla） | 正常对局 0 | 非断网时 >0 = 主机侧回包断了 |
 | `entity_changed` | 客机 | 本地实体 ID 变化（detail=old=旧ID） | 换关/换房时出现 | 对局中频繁出现 = 重探测误判 |
-| `probe_client` | 客机 | B1 交互逻辑延迟：按键到状态机生效（detail=`action=...;total_ms=...`） | 每次成功交互 1 条；`result=timeout` 应为 0 | 大量 timeout = 交互未被确认或映射缺失 |
-| `probe_host` | 主机 | B1：主机处理交互事件耗时（detail=`action=...;proc_ms=...`） | 与客机同动作成对出现 | 主机侧缺行 = 事件未送达或未处理 |
+| `probe_client` | 客机 | 交互逻辑延迟：按键到状态机生效（detail=`action=...;total_ms=...`） | 每次成功交互 1 条；`result=timeout` 应为 0 | 大量 timeout = 交互未被确认或映射缺失 |
+| `probe_host` | 主机 | 主机处理交互事件耗时（detail=`action=...;proc_ms=...`） | 与客机同动作成对出现 | 主机侧缺行 = 事件未送达或未处理 |
 
 **正常一局的期望事件顺序**
 - 主机：`payload_registered` → `hello` → `residual`* → `converged`
@@ -77,7 +77,7 @@
 - `residual`：p50 / p95 / 超过 0.2m 的占比；
 - `rtt`：p50 / p95（客机行最直观）；
 - 事件计数：15 分钟正常局应满足 `ack_timeout=0`、`heartbeat_timeout=0`、`converge_timeout=0`、`coord_rejected=0`、`align_failed=0`、`payload_registered` 每侧 ≤ 少量；
-- 交互探针（B1）：按动作分组记录 `probe_client.total_ms` 的 p50 / p95，与同动作 `probe_host.proc_ms` 的 p50 / p95；`total - proc` 即网络+排队估算；开启 `[FallbackSmooth] Enabled=true` 时另记徽标状态与体感回弹次数。
+- 交互探针：按动作分组记录 `probe_client.total_ms` 的 p50 / p95，与同动作 `probe_host.proc_ms` 的 p50 / p95；`total - proc` 即网络+排队估算；开启 `[FallbackSmooth] Enabled=true` 时另记徽标状态与体感回弹次数。
 - HUD：全程绿（除 T1/T5/T6 的预期变色），变色时刻与 CSV 事件时间对得上。
 
 ## 3. 判定
