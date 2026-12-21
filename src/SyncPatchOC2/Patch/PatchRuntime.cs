@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Reflection;
 using Team17.Online.Multiplayer.Messaging;
 using SyncPatchOC2.Config;
@@ -231,6 +232,105 @@ namespace SyncPatchOC2.Patch
                 SafeRecord("should_correct", ex);
             }
             return true;
+        }
+
+        /// <summary>
+        /// v0.1.1 客机：投掷/放置按键消息发出前（ClientMessenger.ChefEventMessage 前缀）调用，
+        /// 立刻补发一条带当前姿态与 IsEvent 的 coord。只在补丁生效（ack 握手完成）时发送。
+        /// </summary>
+        public static void NotifyClientChefEvent(ChefEventMessage.ChefEventType type)
+        {
+            if (!s_Initialised || !s_Config.PatchEnabled.Value || s_Circuit.IsTripped || s_Hub == null)
+            {
+                return;
+            }
+            if (s_Role == null || !s_Role.IsClient)
+            {
+                return;
+            }
+            if (type != ChefEventMessage.ChefEventType.Place && type != ChefEventMessage.ChefEventType.Throw)
+            {
+                return;
+            }
+            try
+            {
+                s_Hub.SendEventPose();
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("client.event_pose", ex);
+            }
+        }
+
+        /// <summary>
+        /// v0.1.1 主机：原版 OnChefEvent 处理前，用客机最近上报姿态（事件补发包或最近周期 coord）
+        /// 对齐主机侧该角色位置与朝向；随后原版放置/投掷判定照常执行。
+        /// 只改位姿输入，不改判定逻辑。CSV 记 event_pose（matched=event|last / applied / lag_ms）。
+        /// </summary>
+        public static void OnHostChefEvent(ServerPlayerControlsImpl_Default instance, Serialisable serialisable)
+        {
+            if (!s_Initialised || !s_Config.PatchEnabled.Value || s_Circuit.IsTripped || s_Hub == null)
+            {
+                return;
+            }
+            if (s_Role == null || !s_Role.IsServer)
+            {
+                return;
+            }
+            try
+            {
+                ChefEventMessage msg = serialisable as ChefEventMessage;
+                if (msg == null || msg.ChefEntityID == 0)
+                {
+                    return;
+                }
+                string action = HostEventAction(msg.EventType);
+                if (action == null)
+                {
+                    return;
+                }
+                // 与原版一致：只处理发给本控件的角色事件（m_entityID 匹配）
+                uint own = HostAuthority.GetControlsEntityId(instance);
+                if (own != 0 && own != msg.ChefEntityID)
+                {
+                    return;
+                }
+                RemotePose pose;
+                if (!s_Hub.TryGetRemotePose(msg.ChefEntityID, out pose))
+                {
+                    return;
+                }
+                bool applied = HostAuthority.ApplyEventPose(msg.ChefEntityID, pose.Position, pose.Velocity,
+                                                            pose.Forward, s_Config);
+                if (s_Csv == null)
+                {
+                    return;
+                }
+                float lagMs = Mathf.Max(0f, (Time.unscaledTime - pose.ReceivedAt) * 1000f);
+                s_Csv.Append("host", msg.ChefEntityID, "event_pose", 0f, pose.Seq, 0f,
+                    "action=" + action +
+                    ";matched=" + (pose.IsEvent ? "event" : "last") +
+                    ";applied=" + (applied ? "1" : "0") +
+                    ";lag_ms=" + lagMs.ToString("F1", CultureInfo.InvariantCulture));
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("host.event_pose", ex);
+            }
+        }
+
+        private static string HostEventAction(ChefEventMessage.ChefEventType type)
+        {
+            switch (type)
+            {
+                case ChefEventMessage.ChefEventType.PickUp: return "PickUp";
+                case ChefEventMessage.ChefEventType.Place: return "Place";
+                case ChefEventMessage.ChefEventType.Take: return "Take";
+                case ChefEventMessage.ChefEventType.Interact: return "Interact";
+                case ChefEventMessage.ChefEventType.TriggerInteract: return "TriggerInteract";
+                case ChefEventMessage.ChefEventType.Throw: return "Throw";
+                default: return null;
+            }
         }
 
         private static uint GetEntityIdOf(ClientChefSynchroniser instance)

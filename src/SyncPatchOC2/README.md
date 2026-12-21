@@ -41,7 +41,8 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 |---|---|---|---|
 | General | PatchEnabled | false | 主开关；关时行为与原版一致 |
 | Diagnostics | Enabled / VerboseLog / CsvEnabled / CsvMaxRows | true / false / true / 5000 | 本地日志与 CSV 诊断 |
-| Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
+| Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | hello/heartbeat 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
+| Coord | SendHz | 10 | 坐标 + 朝向持续上报频率（Hz，夹在 2–30）；事件瞬间补发不受此限 |
 | Handover | SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds | true / 0.2 / 2 | 软切换收敛阈值与超时 |
 | Safety | MaxCorrectionSpeed / MaxSnapDistanceMeters / CircuitMaxFailures / CircuitWindowSeconds | 6 / 2.5 / 8 / 60 | 对齐限速限距、熔断阈值 |
 | Probe | Enabled | true | 只读交互逻辑延迟探针（写 CSV，不改行为） |
@@ -74,6 +75,14 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 - 主机与客机时钟不同源，两侧各自记本地毫秒；用 `total_ms - proc_ms` 估算网络+排队部分。
 - 纯只读观察，不修改任何参数、返回值或游戏状态；`[Probe] Enabled=false` 或关 CSV 即停止记录。
 
+## 朝向与事件瞬间姿态对齐（v0.1.1，协议 v3）
+
+- `coord` 携带 `Forward`（角色朝向）与 `IsEvent` 标记；默认 10Hz 持续上报（`[Coord] SendHz`）。
+- 客机在 `Place` / `Throw` 消息发出瞬间补发一条 `IsEvent` 姿态包（不受 `SendHz` 限制，50ms 最小间隔）。
+- 主机每收到 `coord` 即对齐位置 + 朝向，并缓存该实体最近姿态；处理原版 `OnChefEvent` 前先把主机侧角色对齐到这份姿态，再让原版放置/投掷判定照常执行。
+- 只提供与原版一致的位姿输入：不改物品判定规则，不改分数与工序，也不解决交互响应延迟（按键到反馈仍走原版主机权威，见 `docs/roadmap.md` R6）。
+- CSV 新增 `event_pose` 行：`detail=action=...;matched=event|last;applied=1|0;lag_ms=...`。
+
 ## 降级兜底表现层平滑（默认关闭）
 
 - 触发：`FallbackSmooth.Enabled=true` 且本机为客机、**当前未生效**（未握手 / 未收敛）；主机永不启用。
@@ -86,7 +95,8 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 ## 当前阶段
 
-阶段 3 + 安全/诊断/UI 增强 + 交互逻辑延迟探针 + 降级兜底平滑已实现：Example 通道双向握手、
-归属校验与物理对齐、软切换跳过回弹；心跳超时降级、换关实体重探测、错误熔断；
-CSV 诊断与 seq/RTT/丢包、交互延迟探针；状态徽标；降级期可选表现层兜底（默认关闭）。
-**全部运行时行为待私人联机实测**（无第二设备）。协议版本 `ProtocolVersion=2`，旧版包直接丢弃。
+v0.1.1（协议 `ProtocolVersion=3`）：阶段 3 + 安全/诊断/UI 增强 + 交互逻辑延迟探针 + 降级兜底平滑 +
+朝向与事件瞬间姿态对齐。Example 通道双向握手、归属校验、位置+朝向对齐、软切换跳过回弹；
+心跳超时降级、换关实体重探测、错误熔断；CSV 诊断与 seq/RTT/丢包、交互延迟探针；状态徽标；
+降级期可选表现层兜底（默认关闭）。**协议 v3 不兼容旧版：主机与已安装客机必须同版本，否则直接丢弃旧包。**
+**全部运行时行为待私人联机实测**（无第二设备）。

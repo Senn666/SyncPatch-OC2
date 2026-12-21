@@ -10,6 +10,7 @@ namespace SyncPatchOC2.Net
     /// 注意：MessageType.Example 本体未被游戏注册为任何消息，收到时原版 Deserialise 会返回 false，
     /// 因此覆盖不会破坏原版行为；本插件 postfix 在 MultiplayerController.Awake 之后注册。
     /// B2-1：ProtocolVersion=2，新增 Seq/EchoTime/LastSeq 用于 RTT 与丢包诊断；旧版本包直接丢弃。
+    /// v3（v0.1.1）：新增 Forward（朝向）与 IsEvent（事件瞬间补发标记）；协议号升 3，旧版包丢弃。
     /// </summary>
     internal sealed class SyncMessage : Serialisable
     {
@@ -20,16 +21,18 @@ namespace SyncPatchOC2.Net
         public const byte OpcodeHeartbeat = 5;
         public const byte OpcodeEcho = 6;
 
-        public const ushort ProtocolVersion = 2;
+        public const ushort ProtocolVersion = 3;
 
         public byte Opcode;
         public ushort Version;
         public uint EntityId;
         public Vector3 Position;
         public Vector3 Velocity;
+        public Vector3 Forward;
         public float NetworkTime;
         public float ClientTimeStamp;
         public bool Ready;
+        public bool IsEvent;
 
         // B2-1 诊断字段
         public uint Seq;
@@ -53,6 +56,10 @@ namespace SyncPatchOC2.Net
             writer.Write(Seq, 32);
             writer.Write(EchoTime);
             writer.Write(LastSeq, 32);
+            writer.Write(Forward.x);
+            writer.Write(Forward.y);
+            writer.Write(Forward.z);
+            writer.Write(IsEvent);
         }
 
         public bool Deserialise(BitStreamReader reader)
@@ -68,6 +75,8 @@ namespace SyncPatchOC2.Net
             Seq = reader.ReadUInt32(32);
             EchoTime = reader.ReadFloat32();
             LastSeq = reader.ReadUInt32(32);
+            Forward = new Vector3(reader.ReadFloat32(), reader.ReadFloat32(), reader.ReadFloat32());
+            IsEvent = reader.ReadBit();
             return true;
         }
 
@@ -89,7 +98,8 @@ namespace SyncPatchOC2.Net
         }
 
         public static SyncMessage Coord(uint entityId, Vector3 position, Vector3 velocity,
-                                        float networkTime, float clientTimeStamp, uint seq)
+                                        Vector3 forward, float networkTime, float clientTimeStamp,
+                                        uint seq, bool isEvent)
         {
             return new SyncMessage
             {
@@ -98,10 +108,12 @@ namespace SyncPatchOC2.Net
                 EntityId = entityId,
                 Position = position,
                 Velocity = velocity,
+                Forward = forward,
                 NetworkTime = networkTime,
                 ClientTimeStamp = clientTimeStamp,
                 Seq = seq,
-                EchoTime = networkTime
+                EchoTime = networkTime,
+                IsEvent = isEvent
             };
         }
 

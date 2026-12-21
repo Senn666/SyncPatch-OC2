@@ -31,6 +31,9 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<float> HandshakeTimeoutSeconds;   // A2-1 心跳超时
         public readonly ConfigEntry<float> EntityRescanSeconds;       // A3-1 实体 ID 重探测间隔
 
+        // v3：坐标/朝向持续上报频率（与握手间隔解耦）；事件瞬间补发不受其限制
+        public readonly ConfigEntry<float> CoordSendHz;
+
         // D1 软切换：偏差收敛到阈值内才通知客机停止接受纠正
         public readonly ConfigEntry<bool> SoftHandoverEnabled;
         public readonly ConfigEntry<float> ConvergeThresholdMeters;   // 约 0.2m
@@ -76,11 +79,14 @@ namespace SyncPatchOC2.Config
                 "兜底平滑偏移衰减半衰期（毫秒），默认 36；下限 5ms。");
 
             HandshakeIntervalSeconds = file.Bind("Handshake", "IntervalSeconds", 1f,
-                "hello/heartbeat/coord 的心跳间隔（秒）。");
+                "hello/heartbeat 心跳间隔（秒）。");
             HandshakeTimeoutSeconds = file.Bind("Handshake", "TimeoutSeconds", 3f,
                 "A2-1 心跳超时（秒）：主机侧清就绪用户、客机侧 ack/converged 失效并恢复原版。");
             EntityRescanSeconds = file.Bind("Handshake", "EntityRescanSeconds", 1f,
                 "A3-1 本地 chef 实体 ID 重探测间隔（秒）；换关后换新 ID 会自动重置本机握手状态。");
+
+            CoordSendHz = file.Bind("Coord", "SendHz", 10f,
+                "坐标+朝向持续上报频率（Hz），默认 10，夹在 2–30。与握手心跳间隔解耦；投掷/放置瞬间补发不受此限。");
 
             SoftHandoverEnabled = file.Bind("Handover", "SoftEnabled", true,
                 "软切换：主机物理对齐到自报坐标且偏差收敛后才通知客机停收纠正。");

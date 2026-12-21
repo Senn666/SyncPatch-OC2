@@ -43,12 +43,14 @@ namespace SyncPatchOC2.Patch
     /// <summary>
     /// 供手动 patch 使用的 ClientMessenger.ChefEventMessage 前缀（ClientMessenger 为 internal，无法用特性引用）。
     /// 三个重载都包含 _type 与 _chef 参数，按名称匹配即可。
+    /// v0.1.1：除 B1 只读探针外，还在 Place/Throw 发出瞬间补发带姿态的事件 coord（见 PatchRuntime.NotifyClientChefEvent）。
     /// </summary>
     internal static class ProbePatches
     {
         private static void ClientChefEventPrefix(ChefEventMessage.ChefEventType _type, GameObject _chef)
         {
             InteractionProbe.OnClientChefEvent(_type, _chef);
+            PatchRuntime.NotifyClientChefEvent(_type);
         }
     }
 }

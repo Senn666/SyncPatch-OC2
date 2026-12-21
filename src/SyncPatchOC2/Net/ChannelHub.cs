@@ -21,6 +21,8 @@ namespace SyncPatchOC2.Net
     /// - coord 上行 + 主机归属校验与物理对齐
     /// - converged 下行通知客机停止接受纠正（软切换）
     /// - B2-1 seq/回显：客机算 RTT、主机按 seq 间隙统计丢包；CSV 落本地诊断
+    /// - v0.1.1（协议 v3）：coord 携带朝向 Forward，按 Coord.SendHz 持续上报；
+    ///   投掷/放置瞬间强制补发带 IsEvent 的 coord，主机缓存最近姿态供 OnChefEvent 前对齐
     /// 只走游戏既有通道，不发起任何外部连接。
     /// </summary>
     internal sealed class ChannelHub
@@ -48,6 +50,12 @@ namespace SyncPatchOC2.Net
             new Dictionary<IOnlineMultiplayerSessionUserId, int>();
         private const int ConvergeRequiredStreak = 3;
 
+        // v0.1.1 主机侧：实体 -> 最近一次上报姿态（周期 coord 或事件瞬间补发）
+        private readonly Dictionary<uint, RemotePose> _remotePoses = new Dictionary<uint, RemotePose>();
+        private const float ResidualCsvIntervalSeconds = 0.5f;   // residual CSV 独立节流到 2Hz
+        private const float RemotePoseMaxAgeSeconds = 2f;        // 超过该时长视为姿态失效
+        private float _lastResidualCsvTime;
+
         private readonly OrderedMessageReceivedCallback _serverCallback;
         private readonly OrderedMessageReceivedCallback _clientCallback;
 
@@ -60,10 +68,12 @@ namespace SyncPatchOC2.Net
         private uint _localEntityId;
         private float _lastHelloTime;
         private float _lastCoordTime;
+        private float _lastEventCoordTime;
         private float _lastAckTime;
         private float _lastConvergedTime;
         private uint _coordSeq;
         private float _lastRtt;
+        private const float EventPoseMinIntervalSeconds = 0.05f;
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool Converged { get { return _converged; } }
@@ -261,13 +271,18 @@ namespace SyncPatchOC2.Net
 
         private void SendCoord(Client client, float now)
         {
-            float interval = Mathf.Max(0.02f, _config.HandshakeIntervalSeconds.Value * 0.5f);
+            float hz = Mathf.Clamp(_config.CoordSendHz.Value, 2f, 30f);
+            float interval = 1f / hz;
             if (now - _lastCoordTime < interval)
             {
                 return;
             }
             _lastCoordTime = now;
+            SendCoordNow(client, now, false);
+        }
 
+        private void SendCoordNow(Client client, float now, bool isEvent)
+        {
             GameObject chef = _bridge.GetChefObject(_localEntityId);
             if (chef == null)
             {
@@ -276,13 +291,61 @@ namespace SyncPatchOC2.Net
             Rigidbody rb = chef.GetComponent<Rigidbody>();
             Vector3 pos = chef.transform.position;
             Vector3 vel = rb == null ? Vector3.zero : rb.velocity;
+            Vector3 forward = chef.transform.forward;
 
             _coordSeq++;
-            float sentAt = Time.unscaledTime;
+            float sentAt = now;
             client.SendMessageToServer(
                 MessageType.Example,
-                SyncMessage.Coord(_localEntityId, pos, vel, sentAt, sentAt, _coordSeq), true);
-            _log.Debug("-> coord entity=" + _localEntityId + " seq=" + _coordSeq + " pos=" + pos);
+                SyncMessage.Coord(_localEntityId, pos, vel, forward, sentAt, sentAt, _coordSeq, isEvent), true);
+            _log.Debug("-> coord entity=" + _localEntityId + " seq=" + _coordSeq +
+                       " event=" + isEvent + " pos=" + pos);
+        }
+
+        /// <summary>
+        /// v0.1.1 客机：投掷/放置按键瞬间强制补发一条带姿态与 IsEvent 的 coord。
+        /// 走同一通道、归属校验与 seq；不受 Coord.SendHz 节流限制，仅 50ms 最小间隔防连发。
+        /// </summary>
+        public void SendEventPose()
+        {
+            if (_role == null || !_role.IsClient)
+            {
+                return;
+            }
+            if (_config == null || !_config.PatchEnabled.Value || (_circuit != null && _circuit.IsTripped))
+            {
+                return;
+            }
+            if (!_callbacksHooked || !_payloadRegistered || !_serverAcked || _localEntityId == 0)
+            {
+                return;
+            }
+            Client client = _bridge.GetClient();
+            if (client == null)
+            {
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (now - _lastEventCoordTime < EventPoseMinIntervalSeconds)
+            {
+                return;
+            }
+            _lastEventCoordTime = now;
+            SendCoordNow(client, now, true);
+        }
+
+        /// <summary>v0.1.1 主机：取该实体最近一次上报姿态；超过 2 秒未更新视为失效。</summary>
+        public bool TryGetRemotePose(uint entityId, out RemotePose pose)
+        {
+            if (_remotePoses.TryGetValue(entityId, out pose))
+            {
+                if (Time.unscaledTime - pose.ReceivedAt <= RemotePoseMaxAgeSeconds)
+                {
+                    return true;
+                }
+            }
+            pose = default(RemotePose);
+            return false;
         }
 
         /// <summary>A3-1：本地实体 ID 变化（换关 / 换房）时只重置本机握手状态。</summary>
@@ -463,15 +526,31 @@ namespace SyncPatchOC2.Net
                 return;
             }
 
-            float residual = HostAuthority.ApplyPosition(msg.EntityId, msg.Position, msg.Velocity, _config);
+            float residual = HostAuthority.ApplyPosition(msg.EntityId, msg.Position, msg.Velocity,
+                                                         msg.Forward, _config);
             if (residual < 0f)
             {
                 _csv.Append("host", msg.EntityId, "align_failed", 0f, msg.Seq, 0f, "entity missing");
                 return;
             }
 
-            // B3-1 residual 采样：复用 coord 节流节奏（约 2Hz），不记坐标绝对值
-            _csv.Append("host", msg.EntityId, "residual", residual, msg.Seq, 0f, "");
+            // v0.1.1：缓存最近姿态（位置/速度/朝向 + 是否事件快照），供事件前对齐与诊断
+            RemotePose pose = new RemotePose();
+            pose.Position = msg.Position;
+            pose.Velocity = msg.Velocity;
+            pose.Forward = msg.Forward;
+            pose.Seq = msg.Seq;
+            pose.ReceivedAt = Time.unscaledTime;
+            pose.IsEvent = msg.IsEvent;
+            _remotePoses[msg.EntityId] = pose;
+
+            // B3-1 residual 采样：coord 已提频到 Coord.SendHz（默认 10Hz），CSV 独立节流到 2Hz，避免刷满截断
+            if (Time.unscaledTime - _lastResidualCsvTime >= ResidualCsvIntervalSeconds)
+            {
+                _lastResidualCsvTime = Time.unscaledTime;
+                _csv.Append("host", msg.EntityId, "residual", residual, msg.Seq, 0f,
+                    msg.IsEvent ? "event=1" : "");
+            }
 
             if (!_convergedUsers.Contains(fromUser))
             {
@@ -580,12 +659,15 @@ namespace SyncPatchOC2.Net
             _convergeStart.Clear();
             _convergedUsers.Clear();
             _convergeStreak.Clear();
+            _remotePoses.Clear();
             _serverAcked = false;
             _converged = false;
             _lastAckTime = 0f;
             _lastConvergedTime = 0f;
             _lastHelloTime = 0f;
             _lastCoordTime = 0f;
+            _lastEventCoordTime = 0f;
+            _lastResidualCsvTime = 0f;
             _coordSeq = 0;
             _lastRtt = 0f;
         }
