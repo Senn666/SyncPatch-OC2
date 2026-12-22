@@ -18,10 +18,11 @@ namespace SyncPatchOC2.Net
     /// - payload 注册（Example 未被本体占用）、双向 hello/ack 握手与心跳保活
     /// - 静默监测：客机只挂只读钩子观察 RunCorrection 纠偏量，平时不发 coord、主机不硬对齐
     /// - 按需触发：客机在滑动窗口内累计足够纠偏后开始干预；常开模式握手后直接保持干预
-    /// - 干预期：客机跳过原版纠正并按 Coord.SendHz 上报位置+朝向；主机只读缓存姿态（事件瞬间临时借用）,
-    ///   不再写刚体位置，显示路径继续走原版逐帧模拟（其他视角保持平滑曲线）
+    /// - 干预期：客机跳过原版纠正并按 Coord.SendHz 上报位置+朝向；主机缓存姿态并在物理帧后置
+    ///   以有界平滑跟随（半衰期/限速，MovePosition/MoveRotation，不改 velocity；目标 0.5s 过期交还原版）
+    /// - 事件姿态借用：临时搬运角色并同步携带物品本体与物理容器，返回时按仍携带与否还原或保留
     /// - 客机自主交还：原版纠偏量连续稳定低于阈值 → 停发 coord、恢复原版纠正
-    /// - 主机看门狗：静止残差/硬残差持续超限 → 撤销干预（Ack.Ready=false 通知客机恢复原版）
+    /// - 主机看门狗：跟随后的残差持续超硬上限 → 撤销干预（Ack.Ready=false 通知客机恢复原版）
     /// - 心跳超时、换关实体变化、异常熔断、异版本包限流记录、CSV 诊断
     /// 只走游戏既有通道，不发起任何外部连接。
     /// </summary>
@@ -58,7 +59,21 @@ namespace SyncPatchOC2.Net
 
         // 主机侧：实体 -> 最近一次上报姿态（仅在干预期收到 coord 时缓存）
         private readonly Dictionary<uint, RemotePose> _remotePoses = new Dictionary<uint, RemotePose>();
+
+        // 主机侧：干预期平滑跟随目标（实体 -> 角色控制与最近上报位姿）
+        private readonly Dictionary<uint, HostFollowState> _hostFollows =
+            new Dictionary<uint, HostFollowState>();
         private float _lastResidualCsvTime;
+
+        private struct HostFollowState
+        {
+            public PlayerControls Controls;
+            public Rigidbody Body;
+            public Vector3 Position;
+            public Quaternion Rotation;
+            public bool HasRotation;
+            public float UpdatedAt;
+        }
 
         // 客机侧：握手 / 干预 / 交还 / 触发统计
         private bool _serverAcked;
@@ -87,6 +102,7 @@ namespace SyncPatchOC2.Net
         private const float EventPoseMinIntervalSeconds = 0.05f;
         private const float HostInterveneIdleExitSeconds = 1f;   // 主机 1s 收不到 coord 自动退出干预期
         private const float HostRevokeBlockSeconds = 2f;         // 撤销后忽略在途 coord / 下发 Ready=false 的时长
+        private const float HostFollowStaleSeconds = 0.5f;       // 超过该时长未更新则停止跟随，交还原版模拟
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool IsClientIntervening { get { return _intervening; } }
@@ -243,6 +259,7 @@ namespace SyncPatchOC2.Net
             if (_entityByUser.TryGetValue(user, out entity))
             {
                 _remotePoses.Remove(entity);
+                _hostFollows.Remove(entity);
             }
             _entityByUser.Remove(user);
             if (removeSeqToo)
@@ -297,6 +314,7 @@ namespace SyncPatchOC2.Net
                 if (entity != 0)
                 {
                     _remotePoses.Remove(entity);
+                    _hostFollows.Remove(entity);
                 }
                 _entityByUser.Remove(user);
                 _log.Info("[host] 客机停止上报，退出干预状态 " + SafeName(user));
@@ -751,8 +769,8 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 主机收到客机上报坐标：归属校验、偏差只看不写、缓存姿态、残差诊断、漂移看门狗。
-        /// v0.1.3 不再 MovePosition 硬对齐——主机继续用原版输入逐帧模拟，其他玩家视角保持原版平滑曲线。
+        /// 主机收到客机上报坐标：归属校验、缓存并更新平滑跟随目标、残差诊断（跟随之后测量）、漂移看门狗。
+        /// v0.1.5 干预期主机在物理帧后置有界平滑跟随客机上报位置/朝向，不改 velocity；目标过期即交还原版。
         /// </summary>
         private void HandleServerCoord(IOnlineMultiplayerSessionUserId fromUser, SyncMessage msg)
         {
@@ -811,7 +829,10 @@ namespace SyncPatchOC2.Net
             _lastInterveneCoord[fromUser] = now;
             _entityByUser[fromUser] = msg.EntityId;
 
-            // 缓存最近姿态，仅用于事件瞬间临时借用（不写回主机位置）
+            // v0.1.5：干预期主机按有界平滑跟随客机上报位置/朝向（物理帧由 PlayerControls.FixedUpdate 后置执行）
+            UpdateHostFollow(msg, now);
+
+            // 缓存最近姿态，仅用于事件瞬间临时借用（含携带物品与容器）
             RemotePose pose = new RemotePose();
             pose.Position = msg.Position;
             pose.Velocity = msg.Velocity;
@@ -830,6 +851,106 @@ namespace SyncPatchOC2.Net
             }
 
             EvaluateHostWatchdog(fromUser, server, msg, residual, now);
+        }
+
+        /// <summary>主机：记录/更新某客机实体的平滑跟随目标（不直接写刚体）。</summary>
+        private void UpdateHostFollow(SyncMessage msg, float now)
+        {
+            EntitySerialisationEntry entry = EntitySerialisationRegistry.GetEntry(msg.EntityId);
+            if (entry == null || entry.m_GameObject == null)
+            {
+                _hostFollows.Remove(msg.EntityId);
+                return;
+            }
+            PlayerControls controls = entry.m_GameObject.GetComponent<PlayerControls>();
+            Rigidbody body = entry.m_GameObject.GetComponent<Rigidbody>();
+            if (controls == null || body == null || body.isKinematic)
+            {
+                _hostFollows.Remove(msg.EntityId);
+                return;
+            }
+
+            HostFollowState state = new HostFollowState();
+            state.Controls = controls;
+            state.Body = body;
+            state.Position = msg.Position;
+            state.UpdatedAt = now;
+            Vector3 forward = msg.Forward;
+            forward.y = 0f;
+            if (forward.sqrMagnitude > 1e-6f)
+            {
+                state.Rotation = Quaternion.LookRotation(forward.normalized, Vector3.up);
+                state.HasRotation = true;
+            }
+            _hostFollows[msg.EntityId] = state;
+        }
+
+        /// <summary>
+        /// v0.1.5 主机物理帧后置平滑跟随：仅干预期且目标未过期（≤0.5s）时生效。
+        /// 以指数趋近（半衰期可配）朝最近上报坐标移动，并限制最大速度，用 MovePosition/MoveRotation
+        /// 写入刚体，不直接改 velocity；残差在跟随后测量，交还/看门狗阈值沿用 v0.1.4。
+        /// </summary>
+        public void StepHostFollow(PlayerControls controls, float now)
+        {
+            if (_config == null || _role == null || !_role.IsServer || controls == null)
+            {
+                return;
+            }
+            if (!_config.PatchEnabled.Value || (_circuit != null && _circuit.IsTripped))
+            {
+                return;
+            }
+            if (_hostFollows.Count == 0 || Time.timeScale <= 0f)
+            {
+                return;
+            }
+
+            bool found = false;
+            HostFollowState state = default(HostFollowState);
+            foreach (KeyValuePair<uint, HostFollowState> kv in _hostFollows)
+            {
+                if (ReferenceEquals(kv.Value.Controls, controls))
+                {
+                    state = kv.Value;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || state.Body == null || state.Body.isKinematic)
+            {
+                return;
+            }
+            if (now - state.UpdatedAt > HostFollowStaleSeconds)
+            {
+                return;
+            }
+
+            float dt = Time.fixedDeltaTime;
+            if (dt <= 0f)
+            {
+                return;
+            }
+            float halfLife = Mathf.Clamp(_config.HostFollowHalfLifeMs.Value, 10f, 500f) * 0.001f;
+            float maxSpeed = Mathf.Clamp(_config.HostFollowMaxSpeedMps.Value, 0.5f, 20f);
+            float alpha = 1f - Mathf.Pow(0.5f, dt / halfLife);
+            Rigidbody body = state.Body;
+
+            Vector3 current = body.position;
+            Vector3 step = (state.Position - current) * alpha;
+            float maxStep = maxSpeed * dt;
+            float stepSq = step.sqrMagnitude;
+            if (stepSq > maxStep * maxStep && stepSq > 1e-12f)
+            {
+                step *= maxStep / Mathf.Sqrt(stepSq);
+            }
+            if (step.sqrMagnitude > 1e-10f)
+            {
+                body.MovePosition(current + step);
+            }
+            if (state.HasRotation)
+            {
+                body.MoveRotation(Quaternion.Slerp(body.rotation, state.Rotation, Mathf.Clamp01(alpha)));
+            }
         }
 
         /// <summary>
@@ -881,6 +1002,7 @@ namespace SyncPatchOC2.Net
             if (entity != 0)
             {
                 _remotePoses.Remove(entity);
+                _hostFollows.Remove(entity);
             }
 
             string detail = "reason=hard;residual=" + residual.ToString("F3", CultureInfo.InvariantCulture) +
@@ -953,6 +1075,7 @@ namespace SyncPatchOC2.Net
             _revokedUntil.Clear();
             _hardResidualSince.Clear();
             _remotePoses.Clear();
+            _hostFollows.Clear();
             _serverAcked = false;
             _intervening = false;
             _lastAckTime = 0f;

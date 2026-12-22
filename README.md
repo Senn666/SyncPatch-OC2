@@ -1,15 +1,15 @@
 # OC2 SyncPatch
 
-面向私人联机场景的坐标同步机制研究插件：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入（客机跳过原版纠正、主机不硬对齐位置），稳定后交还；独立实现，开源发布。
+面向私人联机场景的坐标同步机制研究插件：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入（客机跳过原版纠正、主机以有界平滑跟随客机位置），稳定后交还；独立实现，开源发布。
 
-> **安装要求：主机必须安装（权威切换发生在主机侧）；客机自愿安装，谁装谁受益。** 未安装的客机保持原版同步行为，但看到的他人位置与已安装者一致。主机未安装时插件不会启用，房间退回原版行为。
+> **安装要求：主机必须安装（权威切换与平滑跟随发生在主机侧）；客机自愿安装，谁装谁受益。** 未安装的客机保持原版同步行为，但看到的他人位置与已安装者一致。主机未安装时插件不会启用，房间退回原版行为。
 >
-> **版本要求：主机与所有已安装的客机必须使用同一版本（当前 v0.1.4，协议 v4）。** 新旧版本混用会直接丢弃对方消息，握手无法建立并显示红色「监测中」降级（日志限流提示「丢弃异版本包 vX」）。
+> **版本要求：主机必须使用当前 v0.1.5（协议 v4），客机建议一并更新到 v0.1.5。** v0.1.5 仍用协议 v4，可与 v0.1.3 / v0.1.4 报文互通，但平滑跟随与携带物品同步均在主机侧，主机不更新则不会生效；与 v0.1.2 及更早版本不互通（异版本包直接丢弃，握手失败显示红色「监测中」，日志限流提示「丢弃异版本包 vX」）。
 
 ## 范围
 
 - 目标现象：主机权威架构下，客机移动已被网络延迟/丢包打断，主机仍以旧位置纠正客机，表现为“往前走一步又被拉回”。
-- v0.1.3 起采用**按需介入**：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入；介入期主机不再硬对齐坐标，继续用原版输入逐帧模拟作为显示（所有视角保持原版连续曲线），客机跳过原版纠正；投掷/放置判定时主机临时借用客机按下瞬间位姿并在调用返回后立刻还原；稳定后自动交还；仅当残差 >1.5m 持续 ≥3 秒这类无法自行收敛的偏差才由主机看门狗兜底撤销干预。**仅改玩家位姿同步，不改分数、配方、工序、操作速度与物品判定逻辑。**
+- v0.1.3 起采用**按需介入**，v0.1.5 补齐位置与投掷/放置起点：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入；介入期客机跳过原版纠正，主机在物理帧按有界平滑跟随客机上报位置与朝向（不直接改速度、不硬贴，曲线连续），使主机看客机位置对得上；投掷/放置判定时主机临时借用客机按下瞬间位姿，并同步移动携带物品本体与物理容器，原版事件返回后角色还原、仍携带的物品一并还原、已投出/放下的物品留在事件位姿；稳定后自动交还；仅当跟随后的残差 >1.5m 持续 ≥3 秒这类无法自行收敛的偏差才由主机看门狗兜底撤销干预。**仅改玩家位姿同步，不改分数、配方、工序、操作速度与物品判定逻辑。**
 - 运行形态：BepInEx 5 x86 插件，Windows PC，Steam 版 Overcooked! 2（Unity 2017.4.8f1 / Mono）。
 - 功能开关：默认关闭补丁；只在显式开启后工作；关闭时行为与原版一致。开启后配置页为中文 7 组（含「按需介入」阈值与「常开模式」），状态徽标三态：黄未开启 / 青蓝监测中 / 绿干预中（降级时显示监测中但变红）。
 
@@ -49,7 +49,7 @@
 
 | 配置项 | 默认 | 取值 | 作用 |
 |---|---|---|---|
-| 事件姿态最大借用距离（米） | `2.5` | 米（≥0.1） | 主机处理原版 `OnChefEvent` 前临时借用客机事件瞬间姿态的最大距离；超过则该次不借用、保留原版输入。 |
+| 事件姿态最大借用距离（米） | `6` | 米（≥0.1） | 主机处理原版 `OnChefEvent` 前临时借用客机事件瞬间姿态（含携带物品容器）的最大距离；超过则该次不借用、保留原版输入。旧配置中仍为 `2.5` 的值会自动迁移为 `6`。 |
 | 熔断次数 | `8` | 整数（≥1） | 熔断窗口内异常次数达到该值，自动暂停介入、退回原版并转红。 |
 | 熔断窗口（秒） | `60` | 秒（≥1） | 异常计数的时间窗口；滑过后自动恢复。 |
 
@@ -58,6 +58,8 @@
 | 配置项 | 默认 | 取值 | 作用 |
 |---|---|---|---|
 | 常开模式 | `false` | `true` / `false` | `false`=按需模式（默认，平时原版运行，检测到反复回弹才临时介入并交还）；`true`=握手后一直保持干预期，被撤销后冷却结束自动重新介入（用于对照与验证曲线）。 |
+| 主机跟随半衰期（毫秒） | `80` | 10–500（越界夹取） | 干预期主机按指数趋近跟随客机上报坐标的平滑半衰期；越小跟得越紧，越大曲线越缓。主机只在物理帧用 `MovePosition/MoveRotation` 写入，不直接改速度。 |
+| 主机跟随最高速度（米/秒） | `6` | 0.5–20（越界夹取） | 干预期主机跟随客机位置的最高移动速度，避免位置突变被瞬间拉过去。 |
 | 触发窗口（秒） | `2` | 秒（≥0.2） | 按需模式统计纠偏次数的滑动时间窗口。 |
 | 触发次数 | `3` | 整数（≥1） | 窗口内达到阈值的纠偏达到该次数后开始干预。 |
 | 单次纠偏阈值（米） | `0.25` | 米（≥0.01） | 只有单次纠偏距离 ≥ 该值才计入触发次数。 |
@@ -65,7 +67,7 @@
 | 最短介入（秒） | `3` | 秒（≥0） | 按需模式一次干预至少持续该时长，避免刚进入就交还。 |
 | 交还稳定时长（秒） | `2` | 秒（≥0.2） | 原版若未跳过会产生的纠偏量连续 ≤「交还纠偏阈值」达到该时长，才交还原版。 |
 | 交还纠偏阈值（米） | `0.15` | 米（≥0.01） | 交还判定使用的纠偏量上限（越小越晚交还）。 |
-| 漂移硬上限（米） | `1.5` | 米（≥0.1） | 看门狗兜底：主机模拟与客机上报位置偏差超过该值并持续「漂移超限时长」→ 撤销干预（`reason=hard`）。正常停步滞后（约 0.3–1.1m）不会触发。 |
+| 漂移硬上限（米） | `1.5` | 米（≥0.1） | 看门狗兜底：主机**跟随后**位置与客机上报位置偏差超过该值并持续「漂移超限时长」→ 撤销干预（`reason=hard`）。阈值沿用 v0.1.4，先实测再调。 |
 | 漂移超限时长（秒） | `3` | 秒（≥0.1） | 超过漂移硬上限需持续的时长，之后撤销干预并通知客机恢复原版纠正。 |
 
 ### 兜底平滑
@@ -93,14 +95,15 @@
 
 ## 测试
 
-实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.1.4 改动说明见 `docs/changelog-v0.1.4.md`（v0.1.3 见 `docs/changelog-v0.1.3.md`）。
+实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.1.5 改动说明见 `docs/changelog-v0.1.5.md`（v0.1.4 见 `docs/changelog-v0.1.4.md`，v0.1.3 见 `docs/changelog-v0.1.3.md`）。
 
 ## Disclaimer
 
 This project is an independent, non-commercial research implementation for private/local use.
-It changes how player positions are synchronised, using on-demand intervention: the game runs
-vanilla by default and the plugin only temporarily takes over when repeated rubber-banding is
-detected, handing control back once stable. The host must install the plugin; client
+It changes how player positions and carried-item event poses are synchronised, using on-demand
+intervention: the game runs vanilla by default and the plugin only temporarily takes over when
+repeated rubber-banding is detected, smoothly following the reporting client's position while
+intervening and handing control back once stable. The host must install the plugin; client
 installation is optional — clients without it keep vanilla synchronisation for their own chef but
 still see consistent positions from other players. Participants should be informed about the change.
 It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.

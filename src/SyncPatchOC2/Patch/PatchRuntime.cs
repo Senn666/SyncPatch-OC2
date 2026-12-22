@@ -339,6 +339,34 @@ namespace SyncPatchOC2.Patch
         }
 
         /// <summary>
+        /// v0.1.5 主机：PlayerControls.FixedUpdate 后置调用，由 ChannelHub 对干预期客机实体做有界平滑跟随。
+        /// 只处理主机侧且目标有效；异常只记录不打断原版物理循环。
+        /// </summary>
+        public static void OnHostPlayerFixedUpdate(PlayerControls controls)
+        {
+            if (!s_Initialised || s_Config == null || !s_Config.PatchEnabled.Value || s_Hub == null)
+            {
+                return;
+            }
+            if (s_Circuit != null && s_Circuit.IsTripped)
+            {
+                return;
+            }
+            if (s_Role == null || !s_Role.IsServer)
+            {
+                return;
+            }
+            try
+            {
+                s_Hub.StepHostFollow(controls, Time.unscaledTime);
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("host.follow", ex);
+            }
+        }
+
+        /// <summary>
         /// v0.1.3 主机：原版 OnChefEvent 处理前（Prefix），临时把主机侧该角色位姿借用为客机最近上报的
         /// 事件瞬间姿态（位置/速度/朝向），让原版放置/投掷判定按客机按下瞬间计算。
         /// 调用返回立刻在 Postfix 还原主机原值（主机显示仍走原版逐帧模拟，不跳变、不漂移）。

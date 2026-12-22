@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using Team17.Online;
 using Team17.Online.Multiplayer.Messaging;
@@ -10,11 +11,12 @@ using UnityEngine;
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// 主机侧权威辅助（v0.1.3 按需介入）：
+    /// 主机侧权威辅助（v0.1.5）：
     /// - 归属校验：实体对应的 ServerChefSynchroniser.m_Owner == 消息来源 sessionUser
-    /// - 只读偏差测量：主机原版模拟位置与客机上报位置的距离（不再硬对齐、不写刚体）
-    /// - 事件瞬间姿态借用：原版 OnChefEvent 处理前临时写入客机事件瞬间位姿，调用返回后立刻还原
-    /// 不改 BuildMessageForRecipient、不改物品判定：位置与朝向均沿用原版模拟作为显示路径。
+    /// - 只读偏差测量：主机位置与客机上报位置的距离（供残差诊断与看门狗）
+    /// - 事件瞬间姿态借用：原版 OnChefEvent 处理前临时写入客机事件瞬间位姿（角色 + 携带物品与容器），
+    ///   调用返回后角色必还原；仍被携带的物品还原，已投出/放下的物品留在事件位姿。
+    /// 不改 BuildMessageForRecipient、不改物品判定规则。
     /// </summary>
     internal static class HostAuthority
     {
@@ -26,7 +28,25 @@ namespace SyncPatchOC2.Net
         private static bool s_ControlsEntityLookedUp;
         private static CircuitBreaker s_Circuit;
 
-        /// <summary>事件姿态借用快照：Prefix 保存原值并临时写入，Postfix 按原值还原。</summary>
+        /// <summary>单个携带物品的借用前快照（物品本体 + 物理容器）。</summary>
+        public struct ItemBorrow
+        {
+            public bool Active;
+            public int AttachTarget;
+            public GameObject ItemGo;
+            public Transform ItemTransform;
+            public Vector3 ItemPosition;
+            public Quaternion ItemRotation;
+            public bool HasContainer;
+            public Rigidbody Container;
+            public Transform ContainerTransform;
+            public Vector3 ContainerPosition;
+            public Quaternion ContainerRotation;
+            public Vector3 ContainerVelocity;
+            public Vector3 ContainerAngularVelocity;
+        }
+
+        /// <summary>事件姿态借用快照：Prefix 保存原值并临时写入，Postfix 按原值还原（已脱离携带的物品不还原）。</summary>
         public struct PoseBorrow
         {
             public bool Active;
@@ -38,6 +58,8 @@ namespace SyncPatchOC2.Net
             public Vector3 RbPosition;
             public Quaternion RbRotation;
             public Vector3 RbVelocity;
+            public ServerPlayerAttachmentCarrier Carrier;
+            public List<ItemBorrow> Items;
         }
 
         public static void Initialise(LogRouter log, CircuitBreaker circuit)
@@ -125,8 +147,8 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 只读测量：主机原版模拟位置与客机上报位置的偏差（米），供残差诊断与漂移看门狗；
-        /// 不写任何刚体/Transform。实体不存在返回 -1。
+        /// 只读测量：主机当前位置（含干预期平滑跟随后的位置）与客机上报位置的偏差（米），
+        /// 供残差诊断与漂移看门狗；不写任何刚体/Transform。实体不存在返回 -1。
         /// </summary>
         public static float GetResidualDistance(uint entityId, Vector3 reportedPosition)
         {
@@ -158,8 +180,11 @@ namespace SyncPatchOC2.Net
         /// <summary>
         /// 事件瞬间姿态借用（Prefix）：在原版 OnChefEvent 执行前，临时把主机侧角色位姿写为
         /// 客机按下瞬间的位置/速度/朝向，使原版放置/投掷判定按客机瞬间姿态计算。
+        /// v0.1.5：同时把角色当前携带的物品本体与物理容器移到事件瞬间对应位姿，
+        /// 避免投掷/放置仍从主机滞后位置出手。
         /// 距离超过 MaxEventPoseDistanceMeters 时不借用（返回 false，保留原版输入）。
-        /// 成功后由 EndEventPoseBorrow 在 OnChefEvent 返回时立刻还原。
+        /// 成功后由 EndEventPoseBorrow 在 OnChefEvent 返回时还原角色；仍被携带的物品一并还原，
+        /// 已被投出/放下的物品留在事件位姿。
         /// </summary>
         public static bool TryBeginEventPoseBorrow(uint entityId, Vector3 targetPosition, Vector3 targetVelocity,
                                                    Vector3 targetForward, PluginConfig config,
@@ -194,9 +219,11 @@ namespace SyncPatchOC2.Net
                     targetRotation = go.transform.rotation;
                 }
 
+                Vector3 oldPosition = go.transform.position;
+                Quaternion oldRotation = go.transform.rotation;
                 borrow.Go = go;
-                borrow.TransformPosition = go.transform.position;
-                borrow.TransformRotation = go.transform.rotation;
+                borrow.TransformPosition = oldPosition;
+                borrow.TransformRotation = oldRotation;
                 if (rb != null && !rb.isKinematic)
                 {
                     borrow.HasRigidbody = true;
@@ -205,6 +232,12 @@ namespace SyncPatchOC2.Net
                     borrow.RbRotation = rb.rotation;
                     borrow.RbVelocity = rb.velocity;
                 }
+
+                // 在移动角色前先抓取携带物品与其物理容器的原始位姿
+                ServerPlayerAttachmentCarrier carrier = FindCarrier(go);
+                borrow.Carrier = carrier;
+                borrow.Items = CaptureHeldItems(carrier);
+
                 borrow.Active = true;
 
                 go.transform.position = targetPosition;
@@ -220,6 +253,39 @@ namespace SyncPatchOC2.Net
                         rb.rotation = targetRotation;
                     }
                     rb.velocity = targetVelocity;
+                }
+
+                // 按同一刚体变换把携带物品本体与容器搬到事件瞬间位姿
+                if (borrow.Items != null)
+                {
+                    Quaternion deltaRotation = hasForward
+                        ? targetRotation * Quaternion.Inverse(oldRotation)
+                        : Quaternion.identity;
+                    for (int i = 0; i < borrow.Items.Count; i++)
+                    {
+                        ItemBorrow item = borrow.Items[i];
+                        if (!item.Active || item.ItemGo == null)
+                        {
+                            continue;
+                        }
+                        Vector3 desiredPosition = targetPosition + deltaRotation * (item.ItemPosition - oldPosition);
+                        Quaternion desiredRotation = deltaRotation * item.ItemRotation;
+                        if (item.ItemTransform != null)
+                        {
+                            item.ItemTransform.position = desiredPosition;
+                            item.ItemTransform.rotation = desiredRotation;
+                        }
+                        if (item.HasContainer && item.Container != null)
+                        {
+                            if (item.ContainerTransform != null)
+                            {
+                                item.ContainerTransform.position = desiredPosition;
+                                item.ContainerTransform.rotation = desiredRotation;
+                            }
+                            item.Container.position = desiredPosition;
+                            item.Container.rotation = desiredRotation;
+                        }
+                    }
                 }
                 return true;
             }
@@ -238,7 +304,10 @@ namespace SyncPatchOC2.Net
             }
         }
 
-        /// <summary>事件姿态还原（Postfix）：把 Prefix 保存的主机原值写回，其它状态不动。</summary>
+        /// <summary>
+        /// 事件姿态还原（Postfix）：写回角色原值；对仍被该角色携带的物品连同物理容器一并还原，
+        /// 已被投出或放下的物品不还原，使其从客机事件位姿自然飞出/落下。
+        /// </summary>
         public static void EndEventPoseBorrow(ref PoseBorrow borrow)
         {
             if (!borrow.Active)
@@ -260,6 +329,44 @@ namespace SyncPatchOC2.Net
                         rb.velocity = borrow.RbVelocity;
                     }
                 }
+
+                if (borrow.Items != null)
+                {
+                    for (int i = 0; i < borrow.Items.Count; i++)
+                    {
+                        ItemBorrow item = borrow.Items[i];
+                        if (!item.Active || item.ItemGo == null)
+                        {
+                            continue;
+                        }
+                        if (!IsStillHeldBy(borrow.Carrier, item))
+                        {
+                            // 已投出/放下（或事件已将其转移）→ 保留在事件位姿，不拉回主机旧位置
+                            continue;
+                        }
+                        if (item.ItemTransform != null)
+                        {
+                            item.ItemTransform.position = item.ItemPosition;
+                            item.ItemTransform.rotation = item.ItemRotation;
+                        }
+                        if (item.HasContainer && item.Container != null)
+                        {
+                            if (item.ContainerTransform != null)
+                            {
+                                item.ContainerTransform.position = item.ContainerPosition;
+                                item.ContainerTransform.rotation = item.ContainerRotation;
+                            }
+                            Rigidbody container = item.Container;
+                            container.position = item.ContainerPosition;
+                            container.rotation = item.ContainerRotation;
+                            if (!container.isKinematic)
+                            {
+                                container.velocity = item.ContainerVelocity;
+                                container.angularVelocity = item.ContainerAngularVelocity;
+                            }
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -275,7 +382,106 @@ namespace SyncPatchOC2.Net
             finally
             {
                 borrow.Active = false;
+                borrow.Items = null;
+                borrow.Carrier = null;
             }
+        }
+
+        private static ServerPlayerAttachmentCarrier FindCarrier(GameObject go)
+        {
+            if (go == null)
+            {
+                return null;
+            }
+            ServerPlayerAttachmentCarrier carrier = go.GetComponent<ServerPlayerAttachmentCarrier>();
+            if (carrier == null)
+            {
+                carrier = go.GetComponentInParent<ServerPlayerAttachmentCarrier>();
+            }
+            if (carrier == null)
+            {
+                carrier = go.GetComponentInChildren<ServerPlayerAttachmentCarrier>(true);
+            }
+            return carrier;
+        }
+
+        private static List<ItemBorrow> CaptureHeldItems(ServerPlayerAttachmentCarrier carrier)
+        {
+            if (carrier == null)
+            {
+                return null;
+            }
+            List<ItemBorrow> items = null;
+            int count = (int)PlayerAttachTarget.COUNT;
+            for (int t = 0; t < count; t++)
+            {
+                GameObject itemGo = carrier.InspectCarriedItem((PlayerAttachTarget)t);
+                if (itemGo == null)
+                {
+                    continue;
+                }
+                if (items != null)
+                {
+                    bool duplicate = false;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        if (ReferenceEquals(items[i].ItemGo, itemGo))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate)
+                    {
+                        continue;
+                    }
+                }
+
+                ItemBorrow item = new ItemBorrow();
+                item.Active = true;
+                item.AttachTarget = t;
+                item.ItemGo = itemGo;
+                item.ItemTransform = itemGo.transform;
+                item.ItemPosition = itemGo.transform.position;
+                item.ItemRotation = itemGo.transform.rotation;
+
+                ServerPhysicalAttachment attachment = itemGo.GetComponent<ServerPhysicalAttachment>();
+                if (attachment == null)
+                {
+                    attachment = itemGo.GetComponentInChildren<ServerPhysicalAttachment>(true);
+                }
+                if (attachment != null)
+                {
+                    Rigidbody container = attachment.AccessRigidbody();
+                    if (container != null)
+                    {
+                        item.HasContainer = true;
+                        item.Container = container;
+                        item.ContainerTransform = container.transform;
+                        item.ContainerPosition = container.transform.position;
+                        item.ContainerRotation = container.transform.rotation;
+                        item.ContainerVelocity = container.velocity;
+                        item.ContainerAngularVelocity = container.angularVelocity;
+                    }
+                }
+
+                if (items == null)
+                {
+                    items = new List<ItemBorrow>(count);
+                }
+                items.Add(item);
+            }
+            return items;
+        }
+
+        private static bool IsStillHeldBy(ServerPlayerAttachmentCarrier carrier, ItemBorrow item)
+        {
+            if (carrier == null || item.ItemGo == null)
+            {
+                return false;
+            }
+            GameObject held = carrier.InspectCarriedItem((PlayerAttachTarget)item.AttachTarget);
+            return ReferenceEquals(held, item.ItemGo);
         }
     }
 }

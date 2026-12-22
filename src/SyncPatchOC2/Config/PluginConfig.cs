@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using BepInEx.Configuration;
 
@@ -47,6 +48,8 @@ namespace SyncPatchOC2.Config
 
         // 按需介入（v0.1.3）
         public readonly ConfigEntry<bool> AlwaysOnMode;
+        public readonly ConfigEntry<float> HostFollowHalfLifeMs;
+        public readonly ConfigEntry<float> HostFollowMaxSpeedMps;
         public readonly ConfigEntry<float> TriggerWindowSeconds;
         public readonly ConfigEntry<int> TriggerMinCorrections;
         public readonly ConfigEntry<float> TriggerMinCorrectionMeters;
@@ -101,8 +104,8 @@ namespace SyncPatchOC2.Config
             CoordSendHz = file.Bind("连接", "坐标上报频率（Hz）", 10f,
                 "干预期间上报位置与朝向的频率（2–30）；未处于干预期时不发送坐标包，投掷/放置瞬间的额外上报不受此限。");
 
-            MaxEventPoseDistanceMeters = file.Bind("同步与保护", "事件姿态最大借用距离（米）", 2.5f,
-                "原版投掷/放置判定前临时借用客机事件瞬间姿态的最大允许距离；超过该值则该次不借用，保留原版输入。");
+            MaxEventPoseDistanceMeters = file.Bind("同步与保护", "事件姿态最大借用距离（米）", 6f,
+                "原版投掷/放置判定前临时借用客机事件瞬间姿态的最大允许距离（米，≥0.1，默认 6）；超过该值则该次不借用，保留原版输入。");
             CircuitMaxFailures = file.Bind("同步与保护", "熔断次数", 8,
                 "时间窗口内异常次数达到该值，自动暂停介入并退回原版。");
             CircuitWindowSeconds = file.Bind("同步与保护", "熔断窗口（秒）", 60f,
@@ -110,6 +113,10 @@ namespace SyncPatchOC2.Config
 
             AlwaysOnMode = file.Bind("按需介入", "常开模式", false,
                 "默认关闭=按需模式（平时完全按原版运行，检测到反复回弹才临时介入，稳定即交还）；开启=握手后一直保持干预（用于对照与验证曲线），发生漂移撤销后冷却结束会自动重新介入。");
+            HostFollowHalfLifeMs = file.Bind("按需介入", "主机跟随半衰期（毫秒）", 80f,
+                "干预期主机按指数趋近跟随客机上报坐标的平滑半衰期（10–500 毫秒）；越小跟得越紧，越大曲线越缓。");
+            HostFollowMaxSpeedMps = file.Bind("按需介入", "主机跟随最高速度（米/秒）", 6f,
+                "干预期主机跟随客机上报位置的最高移动速度（0.5–20 米/秒），避免位置突变被瞬间拉过去。");
             TriggerWindowSeconds = file.Bind("按需介入", "触发窗口（秒）", 2f,
                 "按需模式统计纠偏次数的滑动时间窗口。");
             TriggerMinCorrections = file.Bind("按需介入", "触发次数", 3,
@@ -186,6 +193,14 @@ namespace SyncPatchOC2.Config
             // v0.1.4：看门狗仅保留极宽硬上限兜底，移除静止漂移判据
             changed |= RemoveIfPresent(file, existingBefore, "按需介入", "静止漂移阈值（米）");
             changed |= RemoveIfPresent(file, existingBefore, "按需介入", "漂移持续时间（秒）");
+
+            // v0.1.5：事件姿态借用距离上限默认值 2.5m → 6m（仅迁移仍为旧默认值的配置）
+            if (existingBefore.Contains(MaxEventPoseDistanceMeters.Definition) &&
+                Math.Abs(MaxEventPoseDistanceMeters.Value - 2.5f) < 0.001f)
+            {
+                MaxEventPoseDistanceMeters.Value = 6f;
+                changed = true;
+            }
 
             for (int i = 0; i < existingBefore.Count; i++)
             {
