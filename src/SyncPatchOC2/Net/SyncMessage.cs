@@ -19,6 +19,7 @@ namespace SyncPatchOC2.Net
         public const byte OpcodeConverged = 4; // v0.1.3 起停用（保留编号）
         public const byte OpcodeHeartbeat = 5;
         public const byte OpcodeEcho = 6;
+        public const byte OpcodeEventItem = 7; // v0.1.6：投掷/放置事件瞬间的物品实体位姿（复用同一报文布局，旧版按未知 opcode 忽略）
 
         public const ushort ProtocolVersion = 4;
 
@@ -126,6 +127,28 @@ namespace SyncPatchOC2.Net
                 Version = ProtocolVersion,
                 Seq = seq,
                 EchoTime = reportedRtt
+            };
+        }
+
+        /// <summary>
+        /// v0.1.6 事件物品位姿：复用既有布局（不改 wire format）——
+        /// EntityId=厨师实体，LastSeq=物品实体，Position=物品世界位置，Velocity=物品刚体速度，
+        /// Forward=物品水平朝向，Seq=事件物品包独立序号。旧版收到未知 opcode 直接忽略，仍按 v4 兼容。
+        /// </summary>
+        public static SyncMessage EventItem(uint chefEntityId, uint itemEntityId, Vector3 position, Vector3 velocity,
+                                            Vector3 forward, float time, uint seq)
+        {
+            return new SyncMessage
+            {
+                Opcode = OpcodeEventItem,
+                Version = ProtocolVersion,
+                EntityId = chefEntityId,
+                LastSeq = itemEntityId,
+                Position = position,
+                Velocity = velocity,
+                Forward = forward,
+                ClientTimeStamp = time,
+                Seq = seq
             };
         }
 

@@ -1,15 +1,15 @@
 # OC2 SyncPatch
 
-面向私人联机场景的坐标同步机制研究插件：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入（客机跳过原版纠正、主机以有界平滑跟随客机位置），稳定后交还；独立实现，开源发布。
+面向私人联机场景的坐标同步机制研究插件：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入（客机跳过原版纠正、主机以有界平滑跟随客机位置），稳定后交还；遇到重生/大炮/传送门等强制位移立即撤销干预；投掷/放置按事件瞬间携带物品的精确位姿处理，主机副本落后时沿地面网格自动追走（实验）。独立实现，开源发布。
 
-> **安装要求：主机必须安装（权威切换与平滑跟随发生在主机侧）；客机自愿安装，谁装谁受益。** 未安装的客机保持原版同步行为，但看到的他人位置与已安装者一致。主机未安装时插件不会启用，房间退回原版行为。
+> **安装要求：主机必须安装（权威切换、平滑跟随、强制位移撤销与事件物品处理发生在主机侧）；客机自愿安装，谁装谁受益。** 未安装的客机保持原版同步行为，但看到的他人位置与已安装者一致。主机未安装时插件不会启用，房间退回原版行为。v0.1.6 的强制位移检测/抑制、事件物品包与追走需要客机侧配合，建议主机与所有客机统一安装 v0.1.6。
 >
-> **版本要求：主机必须使用当前 v0.1.5（协议 v4），客机建议一并更新到 v0.1.5。** v0.1.5 仍用协议 v4，可与 v0.1.3 / v0.1.4 报文互通，但平滑跟随与携带物品同步均在主机侧，主机不更新则不会生效；与 v0.1.2 及更早版本不互通（异版本包直接丢弃，握手失败显示红色「监测中」，日志限流提示「丢弃异版本包 vX」）。
+> **版本要求：主机必须使用当前 v0.1.6（协议 v4），客机建议一并更新到 v0.1.6。** v0.1.6 仍用协议 v4 并新增卡片内 opcode `OpcodeEventItem=7`，与 v0.1.3 / v0.1.4 / v0.1.5 报文兼容（旧版忽略未知 opcode），但强制位移回退、跟随插值/转向限速、事件物品精确位姿与追走需两端均为 v0.1.6 才完整生效；与 v0.1.2 及更早版本不互通（异版本包直接丢弃，握手失败显示红色「监测中」，日志限流提示「丢弃异版本包 vX」）。
 
 ## 范围
 
 - 目标现象：主机权威架构下，客机移动已被网络延迟/丢包打断，主机仍以旧位置纠正客机，表现为“往前走一步又被拉回”。
-- v0.1.3 起采用**按需介入**，v0.1.5 补齐位置与投掷/放置起点：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入；介入期客机跳过原版纠正，主机在物理帧按有界平滑跟随客机上报位置与朝向（不直接改速度、不硬贴，曲线连续），使主机看客机位置对得上；投掷/放置判定时主机临时借用客机按下瞬间位姿，并同步移动携带物品本体与物理容器，原版事件返回后角色还原、仍携带的物品一并还原、已投出/放下的物品留在事件位姿；稳定后自动交还；仅当跟随后的残差 >1.5m 持续 ≥3 秒这类无法自行收敛的偏差才由主机看门狗兜底撤销干预。**仅改玩家位姿同步，不改分数、配方、工序、操作速度与物品判定逻辑。**
+- v0.1.3 起采用**按需介入**，v0.1.5 补齐位置与投掷/放置起点，v0.1.6 补齐强制位移回退、事件物品精确位姿与远处追走：默认完全按原版运行并只读监测，检测到客机反复回弹才临时介入；介入期客机跳过原版纠正，主机在物理帧按有界平滑跟随客机上报位置与朝向（不直接改速度、不硬贴，曲线连续，跟随期间临时开启刚体插值并限制转向角速度），使主机看客机位置对得上；投掷/放置判定时主机临时借用客机按下瞬间位姿，并同步移动携带物品本体与物理容器（另发一条 `OpcodeEventItem` 携带物品实体世界位姿，匹配时按精确位姿放置），原版事件返回后角色还原、仍携带的物品一并还原、已投出/放下的物品留在事件位姿；检测到重生/大炮/传送门等强制位移立即撤销干预并短暂交还原版，防止被拉回；客机空闲而主机副本落后（默认 0.45–8m）时沿地面网格把合成移动轴发给主机，让原版模拟把主机副本走过来；稳定后自动交还；仅当跟随后的残差 >1.5m 持续 ≥3 秒这类无法自行收敛的偏差才由主机看门狗兜底撤销干预。**仅改玩家位姿与携带物品的事件姿态输入，不改分数、配方、工序、操作速度与物品判定逻辑。**
 - 运行形态：BepInEx 5 x86 插件，Windows PC，Steam 版 Overcooked! 2（Unity 2017.4.8f1 / Mono）。
 - 功能开关：默认关闭补丁；只在显式开启后工作；关闭时行为与原版一致。开启后配置页为中文 7 组（含「按需介入」阈值与「常开模式」），状态徽标三态：黄未开启 / 青蓝监测中 / 绿干预中（降级时显示监测中但变红）。
 
@@ -60,6 +60,12 @@
 | 常开模式 | `false` | `true` / `false` | `false`=按需模式（默认，平时原版运行，检测到反复回弹才临时介入并交还）；`true`=握手后一直保持干预期，被撤销后冷却结束自动重新介入（用于对照与验证曲线）。 |
 | 主机跟随半衰期（毫秒） | `80` | 10–500（越界夹取） | 干预期主机按指数趋近跟随客机上报坐标的平滑半衰期；越小跟得越紧，越大曲线越缓。主机只在物理帧用 `MovePosition/MoveRotation` 写入，不直接改速度。 |
 | 主机跟随最高速度（米/秒） | `6` | 0.5–20（越界夹取） | 干预期主机跟随客机位置的最高移动速度，避免位置突变被瞬间拉过去。 |
+| 主机跟随转向限速（度/秒） | `720` | 90–1440（越界夹取） | 干预期主机跟随朝向的最大角速度，避免朝向突变在主机视角甩头；跟随期间临时开启刚体插值（退出时还原）。 |
+| 强制位移判定距离（米） | `3` | 1–10（越界夹取） | 相邻上报/单帧位移超过该值且速率异常（>15m/s）即判为强制位移（死亡重生、大炮、传送门等）；命中后撤销干预并短暂交还原版。 |
+| 强制位移回退保持（秒） | `2` | 0.5–10（越界夹取） | 判定强制位移后主机撤销/客机抑制干预期的时间，期间完全按原版纠正，结束后重新按需触发。 |
+| 主机副本追走（实验） | `true` | `true` / `false` | 客机空闲且主机副本落后时，用地面网格规划路径并向主机发送合成移动轴，让原版模拟把主机副本沿地面走过来；无网格或异常自动跳过。 |
+| 追走最大距离（米） | `8` | 2–20（越界夹取） | 主机副本落后超过该水平距离时不再追走，交给平滑跟随与看门狗处理。 |
+| 追走停止距离（米） | `0.45` | 0.15–2（越界夹取） | 主机副本追到该水平距离以内即停止追走并补发零轴输入。 |
 | 触发窗口（秒） | `2` | 秒（≥0.2） | 按需模式统计纠偏次数的滑动时间窗口。 |
 | 触发次数 | `3` | 整数（≥1） | 窗口内达到阈值的纠偏达到该次数后开始干预。 |
 | 单次纠偏阈值（米） | `0.25` | 米（≥0.01） | 只有单次纠偏距离 ≥ 该值才计入触发次数。 |
@@ -95,15 +101,18 @@
 
 ## 测试
 
-实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.1.5 改动说明见 `docs/changelog-v0.1.5.md`（v0.1.4 见 `docs/changelog-v0.1.4.md`，v0.1.3 见 `docs/changelog-v0.1.3.md`）。
+实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.1.6 改动说明见 `docs/changelog-v0.1.6.md`（v0.1.5 见 `docs/changelog-v0.1.5.md`，v0.1.4 见 `docs/changelog-v0.1.4.md`，v0.1.3 见 `docs/changelog-v0.1.3.md`）。
 
 ## Disclaimer
 
 This project is an independent, non-commercial research implementation for private/local use.
-It changes how player positions and carried-item event poses are synchronised, using on-demand
+It changes how player positions, orientations and carried-item event poses are synchronised, using on-demand
 intervention: the game runs vanilla by default and the plugin only temporarily takes over when
 repeated rubber-banding is detected, smoothly following the reporting client's position while
-intervening and handing control back once stable. The host must install the plugin; client
+intervening and handing control back once stable. Forced moves (respawn, cannons, portals) immediately
+revoke the intervention; carried items at throw/place events use exact event poses; and when a client is
+idle and its host-side copy lags behind, a synthetic movement axis is sent so the original host simulation
+walks the copy along the floor grid (experimental). The host must install the plugin; client
 installation is optional — clients without it keep vanilla synchronisation for their own chef but
 still see consistent positions from other players. Participants should be informed about the change.
 It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.

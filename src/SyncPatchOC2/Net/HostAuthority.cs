@@ -34,6 +34,8 @@ namespace SyncPatchOC2.Net
             public bool Active;
             public int AttachTarget;
             public GameObject ItemGo;
+            public bool HasEntityId;
+            public uint EntityId;
             public Transform ItemTransform;
             public Vector3 ItemPosition;
             public Quaternion ItemRotation;
@@ -182,15 +184,20 @@ namespace SyncPatchOC2.Net
         /// 客机按下瞬间的位置/速度/朝向，使原版放置/投掷判定按客机瞬间姿态计算。
         /// v0.1.5：同时把角色当前携带的物品本体与物理容器移到事件瞬间对应位姿，
         /// 避免投掷/放置仍从主机滞后位置出手。
+        /// v0.1.6：若客机经 OpcodeEventItem 上报了事件瞬间物品实体世界位姿（hasEventItem），
+        /// 对应物品直接采用该精确位置/水平朝向；未匹配时回退到相对角色的刚体变换。
         /// 距离超过 MaxEventPoseDistanceMeters 时不借用（返回 false，保留原版输入）。
         /// 成功后由 EndEventPoseBorrow 在 OnChefEvent 返回时还原角色；仍被携带的物品一并还原，
         /// 已被投出/放下的物品留在事件位姿。
         /// </summary>
         public static bool TryBeginEventPoseBorrow(uint entityId, Vector3 targetPosition, Vector3 targetVelocity,
                                                    Vector3 targetForward, PluginConfig config,
-                                                   out PoseBorrow borrow)
+                                                   bool hasEventItem, uint eventItemEntityId,
+                                                   Vector3 eventItemPosition, Vector3 eventItemForward,
+                                                   out PoseBorrow borrow, out bool usedExactItem)
         {
             borrow = default(PoseBorrow);
+            usedExactItem = false;
             try
             {
                 EntitySerialisationEntry entry = EntitySerialisationRegistry.GetEntry(entityId);
@@ -268,8 +275,24 @@ namespace SyncPatchOC2.Net
                         {
                             continue;
                         }
-                        Vector3 desiredPosition = targetPosition + deltaRotation * (item.ItemPosition - oldPosition);
-                        Quaternion desiredRotation = deltaRotation * item.ItemRotation;
+                        Vector3 desiredPosition;
+                        Quaternion desiredRotation;
+                        if (hasEventItem && item.HasEntityId && item.EntityId == eventItemEntityId)
+                        {
+                            // v0.1.6：客机事件瞬间物品实体世界位姿（精确落点/起点）
+                            desiredPosition = eventItemPosition;
+                            Vector3 itemForward = eventItemForward;
+                            itemForward.y = 0f;
+                            desiredRotation = itemForward.sqrMagnitude > 1e-6f
+                                ? Quaternion.LookRotation(itemForward.normalized, Vector3.up)
+                                : deltaRotation * item.ItemRotation;
+                            usedExactItem = true;
+                        }
+                        else
+                        {
+                            desiredPosition = targetPosition + deltaRotation * (item.ItemPosition - oldPosition);
+                            desiredRotation = deltaRotation * item.ItemRotation;
+                        }
                         if (item.ItemTransform != null)
                         {
                             item.ItemTransform.position = desiredPosition;
@@ -441,6 +464,19 @@ namespace SyncPatchOC2.Net
                 item.Active = true;
                 item.AttachTarget = t;
                 item.ItemGo = itemGo;
+                try
+                {
+                    uint itemEntityId = EntitySerialisationRegistry.GetId(itemGo);
+                    if (itemEntityId != 0)
+                    {
+                        item.HasEntityId = true;
+                        item.EntityId = itemEntityId;
+                    }
+                }
+                catch
+                {
+                    item.HasEntityId = false;
+                }
                 item.ItemTransform = itemGo.transform;
                 item.ItemPosition = itemGo.transform.position;
                 item.ItemRotation = itemGo.transform.rotation;

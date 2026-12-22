@@ -331,6 +331,8 @@ namespace SyncPatchOC2.Patch
             try
             {
                 s_Hub.SendEventPose();
+                // v0.1.6：同瞬间补发携带物品本体世界位姿，让主机投掷/放置的起点更精确
+                s_Hub.SendEventItemPose();
             }
             catch (Exception ex)
             {
@@ -405,14 +407,38 @@ namespace SyncPatchOC2.Patch
                 {
                     return;
                 }
+                bool isPlaceOrThrow = action == "Place" || action == "Throw";
                 RemotePose pose;
-                if (!s_Hub.TryGetRemotePose(msg.ChefEntityID, out pose))
+                if (!s_Hub.TryGetRemotePose(msg.ChefEntityID, isPlaceOrThrow, out pose))
                 {
                     return;
                 }
+                bool hasItemPose = false;
+                uint eventItemEntityId = 0;
+                Vector3 eventItemPos = Vector3.zero;
+                Vector3 eventItemForward = Vector3.forward;
+                if (isPlaceOrThrow)
+                {
+                    uint snapItemId;
+                    Vector3 snapPos;
+                    Vector3 snapForward;
+                    // Place 的 EntityID 是放置目标而非携带物品，传 0 表示按厨师取最近事件物品
+                    uint expectItem = action == "Place" ? 0u : msg.EntityID;
+                    if (s_Hub.TryTakeEventItem(msg.ChefEntityID, expectItem, Time.unscaledTime,
+                                               out snapItemId, out snapPos, out snapForward))
+                    {
+                        hasItemPose = true;
+                        eventItemEntityId = snapItemId;
+                        eventItemPos = snapPos;
+                        eventItemForward = snapForward;
+                    }
+                }
                 HostAuthority.PoseBorrow borrow;
-                bool applied = HostAuthority.TryBeginEventPoseBorrow(msg.ChefEntityID, pose.Position, pose.Velocity,
-                                                                     pose.Forward, s_Config, out borrow);
+                bool usedExactItem;
+                bool applied = HostAuthority.TryBeginEventPoseBorrow(
+                    msg.ChefEntityID, pose.Position, pose.Velocity, pose.Forward, s_Config,
+                    hasItemPose, eventItemEntityId, eventItemPos, eventItemForward,
+                    out borrow, out usedExactItem);
                 if (applied)
                 {
                     s_EventBorrow = borrow;
@@ -428,6 +454,7 @@ namespace SyncPatchOC2.Patch
                     "action=" + action +
                     ";matched=" + (pose.IsEvent ? "event" : "last") +
                     ";applied=" + (applied ? "1" : "0") +
+                    ";item=" + (!isPlaceOrThrow ? "na" : (usedExactItem ? "exact" : (hasItemPose ? "rigid" : "none"))) +
                     ";lag_ms=" + lagMs.ToString("F1", CultureInfo.InvariantCulture));
             }
             catch (Exception ex)

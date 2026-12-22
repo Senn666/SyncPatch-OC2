@@ -50,6 +50,12 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<bool> AlwaysOnMode;
         public readonly ConfigEntry<float> HostFollowHalfLifeMs;
         public readonly ConfigEntry<float> HostFollowMaxSpeedMps;
+        public readonly ConfigEntry<float> HostFollowMaxTurnDegPerSec;
+        public readonly ConfigEntry<float> ForcedMoveJumpMeters;
+        public readonly ConfigEntry<float> ForcedMoveHoldSeconds;
+        public readonly ConfigEntry<bool> HostWalkCatchUpEnabled;
+        public readonly ConfigEntry<float> HostWalkCatchUpMaxDistanceMeters;
+        public readonly ConfigEntry<float> HostWalkCatchUpStopMeters;
         public readonly ConfigEntry<float> TriggerWindowSeconds;
         public readonly ConfigEntry<int> TriggerMinCorrections;
         public readonly ConfigEntry<float> TriggerMinCorrectionMeters;
@@ -117,6 +123,18 @@ namespace SyncPatchOC2.Config
                 "干预期主机按指数趋近跟随客机上报坐标的平滑半衰期（10–500 毫秒）；越小跟得越紧，越大曲线越缓。");
             HostFollowMaxSpeedMps = file.Bind("按需介入", "主机跟随最高速度（米/秒）", 6f,
                 "干预期主机跟随客机上报位置的最高移动速度（0.5–20 米/秒），避免位置突变被瞬间拉过去。");
+            HostFollowMaxTurnDegPerSec = file.Bind("按需介入", "主机跟随转向限速（度/秒）", 720f,
+                "v0.1.6 主机跟随朝向的角速度上限（90–1440 度/秒），避免朝向突变在主机视角里甩头。");
+            ForcedMoveJumpMeters = file.Bind("按需介入", "强制位移判定距离（米）", 3f,
+                "v0.1.6 主客机检测位置瞬移的阈值（1–10 米）：相邻上报/单帧位移超过该值即判为强制位移（死亡/大炮/传送门等），按强制位移回退处理。");
+            ForcedMoveHoldSeconds = file.Bind("按需介入", "强制位移回退保持（秒）", 2f,
+                "v0.1.6 判定强制位移后主机撤销/客机抑制干预的时长（0.5–10 秒）；期间完全交还原版纠正，结束后重新按需触发。");
+            HostWalkCatchUpEnabled = file.Bind("按需介入", "主机副本追走（实验）", true,
+                "v0.1.6 客机空闲且主机副本落后超过停止距离时，用地面网格规划路径并向主机发送合成移动轴，让原版模拟把主机副本沿可行走地面走过来（仅干预期、仅客机侧生效；无网格或异常时自动跳过）。");
+            HostWalkCatchUpMaxDistanceMeters = file.Bind("按需介入", "追走最大距离（米）", 8f,
+                "v0.1.6 主机副本落后超过该水平距离（2–20 米）时不再追走，交给平滑跟随与看门狗处理。");
+            HostWalkCatchUpStopMeters = file.Bind("按需介入", "追走停止距离（米）", 0.45f,
+                "v0.1.6 主机副本追到该水平距离以内（0.15–2 米）即停止追走并发送零轴输入。");
             TriggerWindowSeconds = file.Bind("按需介入", "触发窗口（秒）", 2f,
                 "按需模式统计纠偏次数的滑动时间窗口。");
             TriggerMinCorrections = file.Bind("按需介入", "触发次数", 3,
