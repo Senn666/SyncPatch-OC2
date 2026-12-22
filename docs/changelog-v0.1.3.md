@@ -119,6 +119,8 @@ v0.1.3 的思路回到原版：平时完全按原版运行，只在确认出现�
 
 ## 五、验收建议
 
+逐项勾选式清单见 [`docs/test-checklist.md`](test-checklist.md)（7 项：单人冒烟、双人进关握手、默认按需对局、常开模式对照、干预期投掷/放置、看门狗撤销与恢复、断网降级与恢复），摘要如下：
+
 1. 单人启动、`启用补丁=true`：徽标红字 `监测中`（通道未就绪 = 降级），日志含 `[SyncPatchOC2] v0.1.3 已加载`。
 2. 两台均 v0.1.3 进关：客机握手前红字 `监测中`，收到 `ack` 后转青蓝 `监测中`；两台 CSV 有 `payload_registered`、`hello`、`ack`。
 3. 默认按需对局：平时与原版一致（青蓝）；连续回弹达到阈值后转绿 `干预中`，干预期 0 回弹；稳定后交还回青蓝；CSV 有成对的 `intervene_start reason=trigger` / `intervene_end reason=handover|idle`。
