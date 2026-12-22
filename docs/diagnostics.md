@@ -11,51 +11,62 @@
 - `role`：`host` / `client`
 - `entity`：涉及的实体 ID（0 表示无）
 - `event`：事件名（见下表）
-- `residual`：主机对齐前偏差（米），仅 `residual` / 收敛相关事件有值
+- `residual`：v0.1.3 为主机原版模拟位置与客机上报位置的偏差（米，只读测量，不再写回主机位置）；仅 `residual` / `intervene_*` / `drift_revoke` 等事件有值
 - `seq`：坐标包序号（或探针序号）
-- `rtt`：客机估算往返（秒）
-- `detail`：分号分隔的补充字段（玩家名、`action=...;total_ms=...` 等）
-- 不记录坐标绝对值；超过 `CsvMaxRows` 时整文件重写为最后 N 行。
-- v0.1.1 起 `coord` 持续上报由 `[Coord] SendHz` 控制（默认 10Hz）；`residual` 采样独立节流为 2Hz（每 0.5 秒），避免 CSV 被高频包刷满截断。
+- `rtt`：客机估算往返（秒）；主机事件若带客机心跳上报的 RTT 也会填入
+- `detail`：分号分隔的补充字段（玩家名、`action=...;total_ms=...`、`reason=...` 等）
+- 不记录坐标绝对值；超过 `诊断 → 诊断表最大行数` 时整文件重写为最近 N 行。
+- v0.1.3 起坐标仅在**干预期**按 `连接 → 坐标上报频率（Hz）` 上报（默认 10Hz）；`residual` 采样独立节流为 2Hz（每 0.5 秒）。
 
 ## 事件表
 
 | event | 哪侧 | 含义 |
 |---|---|---|
-| `payload_registered` | 两侧 | Example 通道注册成功（detail=`v3`） |
-| `hello` | 主机 | 收到客机重新握手 |
-| `rehandshake` | 主机 | 收到重新握手的 hello 时清除了旧收敛记录 |
+| `payload_registered` | 两侧 | Example 通道注册成功（detail=`v4`） |
+| `version_dropped` | 两侧 | 收到异版本包并丢弃（detail=`peer=vX`；同版本对端只记一次并写一条日志） |
+| `hello` | 主机 | 收到客机 hello |
+| `rehandshake` | 主机 | 收到重新握手的 hello 时清除了旧干预/撤销状态 |
 | `ack` | 客机 | 收到主机 ack，握手完成 |
-| `residual` | 主机 | 坐标对齐前偏差采样（2Hz；事件瞬间包带 `event=1`） |
-| `event_pose` | 主机 | 处理 ChefEvent 前用上报姿态对齐主机侧角色，detail=`action=...;matched=event|last;applied=1|0;lag_ms=...` |
-| `converged` | 主机/客机 | 软切换收敛完成 |
-| `converge_timeout` | 主机 | 超时未收敛，本轮维持原版纠正 |
-| `align_failed` | 主机 | 对齐时实体不存在 |
+| `intervene_start` | 客机 / 主机 | 客机：开始干预（detail=`reason=trigger|always_on;...`）；主机：首次收到该客机干预期 coord（detail=`user=...`） |
+| `intervene_end` | 客机 / 主机 | 客机：结束干预（detail=`reason=handover|revoked|timeout|entity_changed;...`）；主机：收不到 coord 超过 1 秒或心跳超时（detail=`reason=idle|timeout;user=...`） |
+| `drift_revoke` | 主机 | 主机漂移看门狗撤销干预并下发 Ack(Ready=false)，detail=`reason=static|hard;residual=...;rtt_ms=...;static_s/hard_s=...;user=...` |
+| `residual` | 主机 | 主机原版模拟位置与客机上报位置的只读偏差采样（2Hz；事件包带 `event=1`） |
+| `event_pose` | 主机 | 处理 ChefEvent 前临时借用上报姿态的判定结果，detail=`action=...;matched=event|last;applied=1|0;lag_ms=...` |
+| `align_failed` | 主机 | 测量偏差/借用姿态时实体不存在（detail=`entity missing`） |
 | `coord_rejected` | 主机 | 归属校验失败 |
 | `packet_loss` | 主机 | seq 间隙统计丢包 |
-| `heartbeat_timeout` | 主机 | 客机心跳超时，移除就绪用户 |
-| `ack_timeout` | 客机 | 主机 ack 超时，恢复原版纠正 |
+| `heartbeat_timeout` | 主机 | 客机心跳超时，移除就绪用户及其干预状态 |
+| `ack_timeout` | 客机 | 主机 ack 超时，终止干预并恢复原版纠正 |
 | `entity_changed` | 客机 | 本地实体 ID 变化（换关/换房） |
 | `probe_client` | 客机 | 交互逻辑延迟：按键到客机状态机生效，detail=`action=...;total_ms=...`（未配对超时 `result=timeout`） |
 | `probe_host` | 主机 | 主机处理交互事件耗时，detail=`action=...;proc_ms=...` |
 
-## 朝向与事件瞬间姿态（v0.1.1）
+> 说明：`converged` / `converge_timeout` 在 v0.1.3 已停用（不再硬对齐，也不再用绝对残差判断收敛）；
+> `intervene_start` / `intervene_end` 可能主机与客机各记一条，用 `role` 区分两侧状态。
 
-- `coord` 报文新增 `Forward`（角色 `transform.forward`）与 `IsEvent` 标记；协议版本 `v3`，旧版包直接丢弃。
-- 客机默认 10Hz 上报位置 + 朝向；在 `Place` / `Throw` 消息发出瞬间强制补发一条 `IsEvent` 姿态包（不受 `SendHz` 限制，50ms 最小间隔）。
-- 主机每收到 `coord` 都对位置与朝向做对齐，并缓存该实体最近姿态（超过 2 秒视为失效）；处理原版 `OnChefEvent` 前先对齐到这份姿态，再让原版放置/投掷判定照常执行。
-- `event_pose` 的 `matched=event` 表示消费到事件瞬间姿态包，`matched=last` 表示最近一次是周期包（事件包晚到或丢失）；`lag_ms` 为姿态包到达主机到事件处理的间隔。
-- 只提供与原版一致的位姿输入，不改物品判定规则、分数与工序；交互响应延迟（按键到反馈）仍由原版主机权威链路决定，不在本机制范围内。
+## 按需介入与漂移看门狗（v0.1.3，协议 v4）
+
+- 默认（`按需介入 → 常开模式=false`）：静默期完全按原版逻辑运行，不发 `coord`、主机不写刚体位置；客机只读观察原版纠偏量（`RunCorrection` 若未跳过会纠正的距离）。
+- 按需触发：`触发窗口（秒）`内，单次纠偏 ≥ `单次纠偏阈值（米）` 的次数达到 `触发次数`，且不在冷却期，则客机开始干预（`intervene_start reason=trigger`）。
+- 常开模式（`常开模式=true`）：握手（`ack`）完成后客机直接进入干预期并持续上报；用于验证各视角曲线与强制接管。
+- 干预期：客机跳过原版纠正、按 `坐标上报频率（Hz）` 上报位置+朝向；主机**不再 `MovePosition` 硬对齐**，继续用原版输入逐帧模拟作为显示路径，只缓存最近姿态并测量偏差。
+- 事件瞬间姿态：客机在 `Place` / `Throw` 消息发出瞬间补发一条 `IsEvent` 姿态包；主机在原版 `OnChefEvent` 前**临时借用**该姿态，方法返回后立刻还原主机原值（`event_pose` 记录 `matched=event|last;applied=1|0;lag_ms=...`）。
+- 按需交还：干预期内纠偏量连续 `交还稳定时长（秒）` 不超过 `交还纠偏阈值（米）`，且已满足 `最短介入（秒）`，客机停止上报并恢复原版纠正（`intervene_end reason=handover`），之后 `触发冷却（秒）` 内不重新触发；主机 1 秒收不到 coord 自动退出干预状态（`intervene_end reason=idle`）。
+- 主机漂移看门狗：满足任一条件撤销干预，立即下发 `Ack(Ready=false)`（2 秒内心跳应答也保持 `Ready=false`、期间忽略在途 coord）：
+  - 客机上报速度接近 0 持续 ≥ RTT + 0.2 秒，主机模拟位置与客机上报位置仍相差 > `静止漂移阈值（米）`（默认 0.35）；
+  - 偏差 > `漂移硬上限（米）`（默认 1.5）持续 ≥ `漂移持续时间（秒）`（默认 0.5）。
+  客机收到 `Ready=false` 立即结束干预（`intervene_end reason=revoked`）并进入冷却。
+- 协议 `ProtocolVersion=4`（报文布局与 v3 相同但语义变更）：v0.1.2 及更早的包会被直接丢弃并限流记一次 `version_dropped`，必须全员同版本。
 
 ## 交互逻辑延迟探针
 
 - 目标动作：`PickUp` / `Place` / `Take` / `Interact` / `TriggerInteract` / `Throw`。
 - 口径是**逻辑延迟**（客机状态机接受新状态的时刻），不是动画或画面延迟。
 - 主机与客机时钟不同源：两侧各自记录本地毫秒，分析时以 `total_ms - proc_ms` 估算网络与排队部分。
-- 只读观察，不改参数、返回值或游戏状态；配置段 `[Probe] Enabled`，并受 `Diagnostics.Enabled` / `CsvEnabled` 约束。
+- 只读观察，不改参数、返回值或游戏状态；配置项 `诊断 → 交互延迟探针`，并受 `诊断 → 启用诊断` / `输出诊断表` 约束。
 
 ## 降级兜底表现层平滑
 
-- 默认关闭（`[FallbackSmooth] Enabled=false`），仅客机未握手/未收敛时起作用，主机不启用。
+- 默认关闭（`兜底平滑 → 启用兜底平滑=false`），仅在客机未处于干预期（监测期）或已熔断降级时起作用，主机不启用。
 - 仅渲染期临时偏移角色模型子物体并在渲染后立即还原，不写物理、速度或位置记录；不影响状态徽标判定。
 - 异常立即全量还原、停用自身并汇入熔断；检测到已加载的同类平滑插件程序集时不自启。

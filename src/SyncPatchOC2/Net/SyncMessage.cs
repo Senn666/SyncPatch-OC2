@@ -5,23 +5,22 @@ using UnityEngine;
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// Example 通道 payload（A1 定案）：opcode 区分 hello / ack / coord / converged / heartbeat / echo。
-    /// 通过覆盖 SerialisationRegistry&lt;MessageType&gt; 的 Example 注册生效，不新增协议枚举。
-    /// 注意：MessageType.Example 本体未被游戏注册为任何消息，收到时原版 Deserialise 会返回 false，
-    /// 因此覆盖不会破坏原版行为；本插件 postfix 在 MultiplayerController.Awake 之后注册。
-    /// B2-1：ProtocolVersion=2，新增 Seq/EchoTime/LastSeq 用于 RTT 与丢包诊断；旧版本包直接丢弃。
-    /// v3（v0.1.1）：新增 Forward（朝向）与 IsEvent（事件瞬间补发标记）；协议号升 3，旧版包丢弃。
+    /// Example 通道 payload（A1 定案）：opcode 区分 hello / ack / coord / converged(停用) / heartbeat / echo。
+    /// 报文布局保持 v3 不变，但语义在 v4 变更，因此 ProtocolVersion=4（旧版包直接丢弃并在日志限流提示）：
+    /// - 主机不再硬对齐 coord，coord 只用于姿态缓存/偏差诊断/看门狗；
+    /// - Ack.Ready=false 表示主机看门狗撤销干预，客机收到后立刻恢复原版纠正；
+    /// - Heartbeat 的 EchoTime 字段复用为客机上报的最近 RTT（秒，仅供主机看门狗静置判据参考）。
     /// </summary>
     internal sealed class SyncMessage : Serialisable
     {
         public const byte OpcodeHello = 1;
         public const byte OpcodeAck = 2;
         public const byte OpcodeCoord = 3;
-        public const byte OpcodeConverged = 4;
+        public const byte OpcodeConverged = 4; // v0.1.3 起停用（保留编号）
         public const byte OpcodeHeartbeat = 5;
         public const byte OpcodeEcho = 6;
 
-        public const ushort ProtocolVersion = 3;
+        public const ushort ProtocolVersion = 4;
 
         public byte Opcode;
         public ushort Version;
@@ -85,14 +84,15 @@ namespace SyncPatchOC2.Net
             return new SyncMessage { Opcode = OpcodeHello, Version = ProtocolVersion };
         }
 
-        public static SyncMessage Ack(uint entityId, uint lastSeq)
+        /// <summary>握手/心跳应答；ready=false 时表示主机撤销该客机当前干预（看门狗触发）。</summary>
+        public static SyncMessage Ack(uint entityId, uint lastSeq, bool ready)
         {
             return new SyncMessage
             {
                 Opcode = OpcodeAck,
                 Version = ProtocolVersion,
                 EntityId = entityId,
-                Ready = true,
+                Ready = ready,
                 LastSeq = lastSeq
             };
         }
@@ -117,21 +117,16 @@ namespace SyncPatchOC2.Net
             };
         }
 
-        public static SyncMessage Converged(uint entityId, uint lastSeq)
+        /// <summary>客机心跳：EchoTime 复用为客机最近一次测得 RTT（秒），仅供主机看门狗诊断参考。</summary>
+        public static SyncMessage Heartbeat(uint seq, float reportedRtt)
         {
             return new SyncMessage
             {
-                Opcode = OpcodeConverged,
+                Opcode = OpcodeHeartbeat,
                 Version = ProtocolVersion,
-                EntityId = entityId,
-                Ready = true,
-                LastSeq = lastSeq
+                Seq = seq,
+                EchoTime = reportedRtt
             };
-        }
-
-        public static SyncMessage Heartbeat(uint seq)
-        {
-            return new SyncMessage { Opcode = OpcodeHeartbeat, Version = ProtocolVersion, Seq = seq };
         }
 
         /// <summary>主机回显：带回客机的 seq 与发包时刻，供客机算 RTT 与丢包。</summary>

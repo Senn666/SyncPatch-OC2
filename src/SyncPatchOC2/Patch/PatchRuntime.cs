@@ -32,6 +32,9 @@ namespace SyncPatchOC2.Patch
         private static float s_PendingSince;
         private static FieldInfo s_LocalControlledField;
         private static bool s_LocalFieldLookedUp;
+        private static bool s_EventBorrowActive;
+        private static int s_EventBorrowDepth;
+        private static HostAuthority.PoseBorrow s_EventBorrow;
 
         public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
                                       ChannelHub hub, CircuitBreaker circuit, DiagnosticCsv csv)
@@ -61,19 +64,22 @@ namespace SyncPatchOC2.Patch
         /// <summary>Example 通道是否就绪（供 UI 徽标读取）。</summary>
         public static bool IsChannelReady { get { return s_ChannelReady; } }
 
-        /// <summary>客机是否完成握手并收敛（供 UI 徽标读取）。</summary>
-        public static bool IsClientEffective
+        /// <summary>客机是否处于干预期（v0.1.3：按需触发或常开模式）。</summary>
+        public static bool IsClientIntervening
         {
-            get { return s_Hub != null && s_Hub.ServerAcked && s_Hub.Converged; }
+            get { return s_Hub != null && s_Hub.IsClientIntervening; }
         }
 
-        /// <summary>
-        /// 主机是否真正在同步（供 UI 徽标读取）：必须有至少一个客机完成握手+收敛，
-        /// 不能只凭"通道就绪"就显示生效中（否则客机没连上时主机也会假绿）。
-        /// </summary>
-        public static bool IsServerEffective
+        /// <summary>主机侧是否至少有一个客机处于干预期（供 UI 徽标读取）。</summary>
+        public static bool IsServerIntervening
         {
-            get { return s_Hub != null && s_Hub.HasConvergedClient; }
+            get { return s_Hub != null && s_Hub.HasInterveningClient; }
+        }
+
+        /// <summary>客机是否已完成与主机的握手/心跳链路（ack 有效）。</summary>
+        public static bool IsClientLinked
+        {
+            get { return s_Hub != null && s_Hub.ServerAcked; }
         }
 
         /// <summary>当前角色字符串（供 UI 徽标读取）。</summary>
@@ -246,7 +252,8 @@ namespace SyncPatchOC2.Patch
 
         /// <summary>
         /// RunCorrection prefix：返回 false 跳过原版纠正。
-        /// 仅已握手 + 已 converged + 无熔断才跳过，其余一律原版。
+        /// v0.1.3：观察本次原版纠偏量（用于按需触发 / 交还稳定判定），仅在
+        /// 客机已握手且正处于干预期、且实体匹配本地实体时才跳过；其余一律原版。
         /// </summary>
         public static bool ShouldRunCorrection(ClientChefSynchroniser instance)
         {
@@ -256,21 +263,21 @@ namespace SyncPatchOC2.Patch
             }
             if (s_Circuit.IsTripped)
             {
-                return true; // A4-1 熔断：放行原版
+                return true; // 熔断：放行原版
             }
-            if (!s_Role.IsClient || !s_Hub.ServerAcked || !s_Hub.Converged)
+            if (s_Role == null || !s_Role.IsClient || s_Hub == null)
             {
                 return true;
             }
-            // 软切换开关关闭时仍跳过纠正（保留配置以便回滚对照）
-            if (!s_Config.SoftHandoverEnabled.Value)
-            {
-                return false;
-            }
-
             try
             {
                 uint entityId = GetEntityIdOf(instance);
+                float distance = GetCorrectionDistance(instance);
+                s_Hub.ObserveClientCorrection(entityId, distance);
+                if (!s_Hub.ServerAcked || !s_Hub.IsClientIntervening)
+                {
+                    return true;
+                }
                 if (entityId != 0 && entityId == s_Hub.LocalEntityId)
                 {
                     return false;
@@ -281,6 +288,26 @@ namespace SyncPatchOC2.Patch
                 SafeRecord("should_correct", ex);
             }
             return true;
+        }
+
+        /// <summary>若未跳过原版纠正，本次大约会把客机从当前本地位置拉向主机权威位置多远（米）。</summary>
+        private static float GetCorrectionDistance(ClientChefSynchroniser instance)
+        {
+            if (instance == null)
+            {
+                return 0f;
+            }
+            try
+            {
+                Vector3 server = instance.GetServerGlobalPosition();
+                Vector3 local = instance.transform.position;
+                return (server - local).magnitude;
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("correction_distance", ex);
+                return 0f;
+            }
         }
 
         /// <summary>
@@ -312,12 +339,18 @@ namespace SyncPatchOC2.Patch
         }
 
         /// <summary>
-        /// v0.1.1 主机：原版 OnChefEvent 处理前，用客机最近上报姿态（事件补发包或最近周期 coord）
-        /// 对齐主机侧该角色位置与朝向；随后原版放置/投掷判定照常执行。
-        /// 只改位姿输入，不改判定逻辑。CSV 记 event_pose（matched=event|last / applied / lag_ms）。
+        /// v0.1.3 主机：原版 OnChefEvent 处理前（Prefix），临时把主机侧该角色位姿借用为客机最近上报的
+        /// 事件瞬间姿态（位置/速度/朝向），让原版放置/投掷判定按客机按下瞬间计算。
+        /// 调用返回立刻在 Postfix 还原主机原值（主机显示仍走原版逐帧模拟，不跳变、不漂移）。
+        /// CSV 记 event_pose（matched=event|last / applied=1|0 / lag_ms）。
         /// </summary>
-        public static void OnHostChefEvent(ServerPlayerControlsImpl_Default instance, Serialisable serialisable)
+        public static void OnHostChefEventPrefix(ServerPlayerControlsImpl_Default instance, Serialisable serialisable)
         {
+            if (s_EventBorrowActive)
+            {
+                s_EventBorrowDepth++;
+                return;
+            }
             if (!s_Initialised || !s_Config.PatchEnabled.Value || s_Circuit.IsTripped || s_Hub == null)
             {
                 return;
@@ -349,8 +382,15 @@ namespace SyncPatchOC2.Patch
                 {
                     return;
                 }
-                bool applied = HostAuthority.ApplyEventPose(msg.ChefEntityID, pose.Position, pose.Velocity,
-                                                            pose.Forward, s_Config);
+                HostAuthority.PoseBorrow borrow;
+                bool applied = HostAuthority.TryBeginEventPoseBorrow(msg.ChefEntityID, pose.Position, pose.Velocity,
+                                                                     pose.Forward, s_Config, out borrow);
+                if (applied)
+                {
+                    s_EventBorrow = borrow;
+                    s_EventBorrowActive = true;
+                    s_EventBorrowDepth = 1;
+                }
                 if (s_Csv == null)
                 {
                     return;
@@ -366,6 +406,30 @@ namespace SyncPatchOC2.Patch
             {
                 SafeRecord("host.event_pose", ex);
             }
+        }
+
+        /// <summary>原版 OnChefEvent 返回后立刻还原事件瞬间借用的主机位姿（含异常路径的配对深度）。</summary>
+        public static void OnHostChefEventPostfix()
+        {
+            if (!s_EventBorrowActive)
+            {
+                return;
+            }
+            s_EventBorrowDepth--;
+            if (s_EventBorrowDepth > 0)
+            {
+                return;
+            }
+            try
+            {
+                HostAuthority.EndEventPoseBorrow(ref s_EventBorrow);
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("host.event_pose_restore", ex);
+            }
+            s_EventBorrowActive = false;
+            s_EventBorrowDepth = 0;
         }
 
         private static string HostEventAction(ChefEventMessage.ChefEventType type)

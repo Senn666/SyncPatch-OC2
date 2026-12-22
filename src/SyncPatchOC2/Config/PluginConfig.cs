@@ -1,122 +1,240 @@
+using System.Collections.Generic;
 using BepInEx.Configuration;
 
 namespace SyncPatchOC2.Config
 {
     /// <summary>
-    /// 全部配置项。默认补丁关闭 / 徽标常驻，符合"关闭时与原版一致"的验收标准。
-    /// 注释中的方案参数对应 2026-12-18 阶段 1 定案（档位③，A1/B1/C2/D1）与后续 A/B/U 修订。
+    /// 全部配置项（中文分组）。旧版英文段/键在构造时自动迁移到新键并移除；
+    /// v0.1.3 分组：基础 / 诊断 / 连接 / 同步与保护 / 按需介入 / 兜底平滑 / 状态徽标。
     /// </summary>
     internal sealed class PluginConfig
     {
-        // A 总开关：补丁默认关闭
+        private static readonly string[] LegacySections =
+        {
+            "General", "Diagnostics", "Handshake", "Coord",
+            "Handover", "Safety", "Probe", "FallbackSmooth", "StatusHud"
+        };
+
+        // 总开关：默认关闭
         public readonly ConfigEntry<bool> PatchEnabled;
 
-        // 只读诊断：默认开启，仅本地日志/CSV，不改游戏行为
+        // 本地诊断（只读）
         public readonly ConfigEntry<bool> DiagnosticsEnabled;
         public readonly ConfigEntry<bool> VerboseLog;
         public readonly ConfigEntry<bool> CsvEnabled;
         public readonly ConfigEntry<int> CsvMaxRows;
 
-        // B1 只读交互延迟探针（只观察，不改任何行为）
+        // 只读交互延迟探针
         public readonly ConfigEntry<bool> ProbeEnabled;
 
-        // §11 降级兜底表现层平滑（默认关闭；仅渲染期偏移，不写物理/速度/位置记录）
+        // 降级兜底表现层平滑（默认关闭）
         public readonly ConfigEntry<bool> FallbackSmoothEnabled;
         public readonly ConfigEntry<float> FallbackMaxOffsetMeters;
         public readonly ConfigEntry<float> FallbackHalfLifeMs;
 
-        // B/C 握手：Example 通道 hello/ack，未就绪保持原版行为。
-        // 单一开关：由 PatchEnabled 控制，不再有独立 Handshake.Enabled（默认值曾为 false，导致只开主开关时客机发不出 hello）。
+        // 连接：握手 / 心跳 / 实体重识别
         public readonly ConfigEntry<float> HandshakeIntervalSeconds;
-        public readonly ConfigEntry<float> HandshakeTimeoutSeconds;   // A2-1 心跳超时
-        public readonly ConfigEntry<float> EntityRescanSeconds;       // A3-1 实体 ID 重探测间隔
+        public readonly ConfigEntry<float> HandshakeTimeoutSeconds;
+        public readonly ConfigEntry<float> EntityRescanSeconds;
 
-        // v3：坐标/朝向持续上报频率（与握手间隔解耦）；事件瞬间补发不受其限制
+        // 干预期坐标与朝向上报频率
         public readonly ConfigEntry<float> CoordSendHz;
 
-        // D1 软切换：偏差收敛到阈值内才通知客机停止接受纠正
-        public readonly ConfigEntry<bool> SoftHandoverEnabled;
-        public readonly ConfigEntry<float> ConvergeThresholdMeters;   // 约 0.2m
-        public readonly ConfigEntry<float> ConvergeTimeoutSeconds;    // 超时回退原版
-
-        // B1 物理对齐：限速 / 限距防瞬移（具体数值待阶段 3 实测调参）
-        public readonly ConfigEntry<float> MaxCorrectionSpeed;
-        public readonly ConfigEntry<float> MaxSnapDistanceMeters;
-
-        // A4-1 熔断：窗口内连续异常超阈值则整体降级原版
+        // 同步与保护：事件姿态借用距离上限 + 异常熔断
+        public readonly ConfigEntry<float> MaxEventPoseDistanceMeters;
         public readonly ConfigEntry<int> CircuitMaxFailures;
         public readonly ConfigEntry<float> CircuitWindowSeconds;
 
-        // U 状态徽标
+        // 按需介入（v0.1.3）
+        public readonly ConfigEntry<bool> AlwaysOnMode;
+        public readonly ConfigEntry<float> TriggerWindowSeconds;
+        public readonly ConfigEntry<int> TriggerMinCorrections;
+        public readonly ConfigEntry<float> TriggerMinCorrectionMeters;
+        public readonly ConfigEntry<float> InterventionCooldownSeconds;
+        public readonly ConfigEntry<float> MinInterventionSeconds;
+        public readonly ConfigEntry<float> HandoverStableSeconds;
+        public readonly ConfigEntry<float> HandoverMaxCorrectionMeters;
+        public readonly ConfigEntry<float> DriftStaticMeters;
+        public readonly ConfigEntry<float> DriftHardMeters;
+        public readonly ConfigEntry<float> DriftHardSeconds;
+
+        // 状态徽标
         public readonly ConfigEntry<int> HudFontSize;
-        public readonly ConfigEntry<float> HudBackgroundAlpha;   // 默认 0
+        public readonly ConfigEntry<float> HudBackgroundAlpha;
         public readonly ConfigEntry<float> HudOffsetX;
         public readonly ConfigEntry<float> HudOffsetY;
-        public readonly ConfigEntry<bool> HudAlwaysShow;         // true=长显；false=状态变化显示3秒
+        public readonly ConfigEntry<bool> HudAlwaysShow;
         public readonly ConfigEntry<float> HudChangeVisibleSeconds;
 
         public PluginConfig(ConfigFile file)
         {
-            PatchEnabled = file.Bind("General", "PatchEnabled", false,
-                "主开关。false=不改同步行为（与原版一致）；徽标仍显示未启用。运行中切换即时生效（无需重启）。");
+            List<ConfigDefinition> existingBefore = new List<ConfigDefinition>(file.Keys);
 
-            DiagnosticsEnabled = file.Bind("Diagnostics", "Enabled", true,
-                "只读诊断：角色 / 坐标 / 回弹事件落本地日志，不改游戏行为。");
-            VerboseLog = file.Bind("Diagnostics", "VerboseLog", false,
-                "输出高频调试日志（可能很大，默认关闭）。");
-            CsvEnabled = file.Bind("Diagnostics", "CsvEnabled", true,
-                "结构化诊断 CSV（BepInEx/diagnostics.csv）。仅事件与偏差采样，不记坐标绝对值。");
-            CsvMaxRows = file.Bind("Diagnostics", "CsvMaxRows", 5000,
-                "CSV 最大行数，超出后覆盖写，避免无限增长。");
-            ProbeEnabled = file.Bind("Probe", "Enabled", true,
-                "只读交互逻辑延迟探针：CSV 记录 probe_client（按键到客机状态机生效）与 probe_host（主机处理耗时）。只观察，不改行为。");
+            PatchEnabled = file.Bind("基础", "启用补丁", false,
+                "总开关。关闭时保持原版行为、只显示左下角状态；在配置管理器（F1）中切换即时生效，直接改配置文件需重启游戏。");
 
-            FallbackSmoothEnabled = file.Bind("FallbackSmooth", "Enabled", false,
-                "降级兜底平滑（默认关闭）：仅客机未握手/未收敛时，渲染期临时偏移 Chef 子物体掩盖回弹；不写物理/速度/位置记录，主机不启用。");
-            FallbackMaxOffsetMeters = file.Bind("FallbackSmooth", "MaxOffsetMeters", 0.38f,
-                "兜底平滑最大视觉偏移（米），夹在 0.05–0.65；默认 0.38。");
-            FallbackHalfLifeMs = file.Bind("FallbackSmooth", "HalfLifeMs", 36f,
-                "兜底平滑偏移衰减半衰期（毫秒），默认 36；下限 5ms。");
+            DiagnosticsEnabled = file.Bind("诊断", "启用诊断", true,
+                "在本地日志记录连接、角色与异常信息，不改游戏行为。");
+            VerboseLog = file.Bind("诊断", "详细日志", false,
+                "输出高频调试日志，排查问题时再打开。");
+            CsvEnabled = file.Bind("诊断", "输出诊断表", true,
+                "在 BepInEx/diagnostics.csv 记录诊断事件与偏差采样（不记录坐标绝对值）。");
+            CsvMaxRows = file.Bind("诊断", "诊断表最大行数", 5000,
+                "诊断表保留的最近行数（最小 100），超出后重写为最近的这些行，避免文件无限增大。");
+            ProbeEnabled = file.Bind("诊断", "交互延迟探针", true,
+                "只读统计按键到操作生效的耗时并写入诊断表，不改游戏行为。");
 
-            HandshakeIntervalSeconds = file.Bind("Handshake", "IntervalSeconds", 1f,
-                "hello/heartbeat 心跳间隔（秒）。");
-            HandshakeTimeoutSeconds = file.Bind("Handshake", "TimeoutSeconds", 3f,
-                "A2-1 心跳超时（秒）：主机侧清就绪用户、客机侧 ack/converged 失效并恢复原版。");
-            EntityRescanSeconds = file.Bind("Handshake", "EntityRescanSeconds", 1f,
-                "A3-1 本地 chef 实体 ID 重探测间隔（秒）；换关后换新 ID 会自动重置本机握手状态。");
+            FallbackSmoothEnabled = file.Bind("兜底平滑", "启用兜底平滑", false,
+                "仅在客机未处于干预期或已降级时，临时在画面上平滑回弹；不写物理与位置数据，主机不启用。");
+            FallbackMaxOffsetMeters = file.Bind("兜底平滑", "最大视觉偏移（米）", 0.38f,
+                "兜底平滑允许的最大画面偏移（0.05–0.65）。");
+            FallbackHalfLifeMs = file.Bind("兜底平滑", "偏移半衰期（毫秒）", 36f,
+                "兜底偏移回正的快慢，数值越小恢复越快（下限 5）。");
 
-            CoordSendHz = file.Bind("Coord", "SendHz", 10f,
-                "坐标+朝向持续上报频率（Hz），默认 10，夹在 2–30。与握手心跳间隔解耦；投掷/放置瞬间补发不受此限。");
+            HandshakeIntervalSeconds = file.Bind("连接", "心跳间隔（秒）", 1f,
+                "握手与心跳的发送间隔。");
+            HandshakeTimeoutSeconds = file.Bind("连接", "心跳超时（秒）", 3f,
+                "超过该时间没收到心跳，判定连接中断并退回原版行为。");
+            EntityRescanSeconds = file.Bind("连接", "实体重识别间隔（秒）", 1f,
+                "重新识别本地厨师实体的间隔；换关或换房后会自动重置连接状态。");
+            CoordSendHz = file.Bind("连接", "坐标上报频率（Hz）", 10f,
+                "干预期间上报位置与朝向的频率（2–30）；未处于干预期时不发送坐标包，投掷/放置瞬间的额外上报不受此限。");
 
-            SoftHandoverEnabled = file.Bind("Handover", "SoftEnabled", true,
-                "软切换：主机物理对齐到自报坐标且偏差收敛后才通知客机停收纠正。");
-            ConvergeThresholdMeters = file.Bind("Handover", "ConvergeThresholdMeters", 0.2f,
-                "软切换收敛阈值（米）。偏差进入该范围才触发切换。");
-            ConvergeTimeoutSeconds = file.Bind("Handover", "ConvergeTimeoutSeconds", 2f,
-                "软切换等待超时（秒）。超时则本轮不接管，保持原版。");
+            MaxEventPoseDistanceMeters = file.Bind("同步与保护", "事件姿态最大借用距离（米）", 2.5f,
+                "原版投掷/放置判定前临时借用客机事件瞬间姿态的最大允许距离；超过该值则该次不借用，保留原版输入。");
+            CircuitMaxFailures = file.Bind("同步与保护", "熔断次数", 8,
+                "时间窗口内异常次数达到该值，自动暂停介入并退回原版。");
+            CircuitWindowSeconds = file.Bind("同步与保护", "熔断窗口（秒）", 60f,
+                "异常计数的时间窗口；窗口滑过后自动恢复。");
 
-            MaxCorrectionSpeed = file.Bind("Safety", "MaxCorrectionSpeed", 6f,
-                "主机物理对齐的最大修正速度（米/秒），防瞬移。阶段 3 实测调参。");
-            MaxSnapDistanceMeters = file.Bind("Safety", "MaxSnapDistanceMeters", 2.5f,
-                "超过该距离不做直接对齐，交给原版逻辑，防穿墙。阶段 3 实测调参。");
+            AlwaysOnMode = file.Bind("按需介入", "常开模式", false,
+                "默认关闭=按需模式（平时完全按原版运行，检测到反复回弹才临时介入，稳定即交还）；开启=握手后一直保持干预（用于对照与验证曲线），发生漂移撤销后冷却结束会自动重新介入。");
+            TriggerWindowSeconds = file.Bind("按需介入", "触发窗口（秒）", 2f,
+                "按需模式统计纠偏次数的滑动时间窗口。");
+            TriggerMinCorrections = file.Bind("按需介入", "触发次数", 3,
+                "按需模式在窗口内达到多少次达到阈值的纠偏后开始干预。");
+            TriggerMinCorrectionMeters = file.Bind("按需介入", "单次纠偏阈值（米）", 0.25f,
+                "按需模式只统计单次纠偏距离不小于该值的纠偏事件。");
+            InterventionCooldownSeconds = file.Bind("按需介入", "触发冷却（秒）", 5f,
+                "交还或撤销后，多长时间内不重新触发干预。");
+            MinInterventionSeconds = file.Bind("按需介入", "最短介入（秒）", 3f,
+                "按需模式一次干预至少持续的时间，避免刚进入就交还。");
+            HandoverStableSeconds = file.Bind("按需介入", "交还稳定时长（秒）", 2f,
+                "按需模式中，纠偏量连续不超过\"交还纠偏阈值\"达到该时长才交还原版。");
+            HandoverMaxCorrectionMeters = file.Bind("按需介入", "交还纠偏阈值（米）", 0.15f,
+                "按需模式中，原版若未被跳过会产生的纠偏量不超过该值才计入交还稳定时长。");
+            DriftStaticMeters = file.Bind("按需介入", "静止漂移阈值（米）", 0.35f,
+                "主机看门狗：客机上报速度接近 0 持续达到 RTT+0.2 秒后，主机模拟与客机上报位置仍相差超过该值则撤销干预。");
+            DriftHardMeters = file.Bind("按需介入", "漂移硬上限（米）", 1.5f,
+                "主机看门狗：主机模拟与客机上报位置相差超过该值并持续达到\"漂移持续时间\"则撤销干预。");
+            DriftHardSeconds = file.Bind("按需介入", "漂移持续时间（秒）", 0.5f,
+                "超过漂移硬上限需持续的时长，之后撤销干预并通知客机恢复原版纠正。");
 
-            CircuitMaxFailures = file.Bind("Safety", "CircuitMaxFailures", 8,
-                "A4-1 熔断：窗口内异常次数达到该值则整体降级原版，所有 hook 放行。");
-            CircuitWindowSeconds = file.Bind("Safety", "CircuitWindowSeconds", 60f,
-                "A4-1 熔断统计窗口（秒）。窗口过后自动恢复。");
+            HudFontSize = file.Bind("状态徽标", "字体大小", 14,
+                "左下角状态文字的字号。");
+            HudBackgroundAlpha = file.Bind("状态徽标", "背景透明度", 0f,
+                "状态文字底色透明度 0–1；0 为纯文字无底色。");
+            HudOffsetX = file.Bind("状态徽标", "水平偏移（像素）", 20f,
+                "状态文字距离屏幕左边的偏移。");
+            HudOffsetY = file.Bind("状态徽标", "垂直偏移（像素）", 20f,
+                "状态文字距离屏幕底边的偏移。");
+            HudAlwaysShow = file.Bind("状态徽标", "始终显示", true,
+                "勾选时常驻显示；取消勾选时仅在状态变化后显示数秒。");
+            HudChangeVisibleSeconds = file.Bind("状态徽标", "状态变化显示秒数", 3f,
+                "未勾选「始终显示」时，状态变化后保持可见的秒数。");
 
-            HudFontSize = file.Bind("StatusHud", "FontSize", 14,
-                "状态徽标字号。");
-            HudBackgroundAlpha = file.Bind("StatusHud", "BackgroundAlpha", 0f,
-                "状态徽标背景透明度 0–1；0=纯文字无底色。");
-            HudOffsetX = file.Bind("StatusHud", "OffsetX", 20f,
-                "状态徽标距左下角 X 偏移（像素）。");
-            HudOffsetY = file.Bind("StatusHud", "OffsetY", 20f,
-                "状态徽标距左下角 Y 偏移（像素）。");
-            HudAlwaysShow = file.Bind("StatusHud", "AlwaysShow", true,
-                "勾选=常驻显示；取消勾选=状态变化时显示数秒后消失。");
-            HudChangeVisibleSeconds = file.Bind("StatusHud", "ChangeVisibleSeconds", 3f,
-                "非长显模式下，状态变化后保持可见的秒数。");
+            MigrateLegacy(file, existingBefore);
+        }
+
+        /// <summary>把旧英文配置值搬到对应中文键（仅当新键尚不存在），随后移除旧段。</summary>
+        private void MigrateLegacy(ConfigFile file, List<ConfigDefinition> existingBefore)
+        {
+            bool changed = false;
+
+            changed |= MigrateIfNew(file, existingBefore, "General", "PatchEnabled", PatchEnabled);
+            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "Enabled", DiagnosticsEnabled);
+            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "VerboseLog", VerboseLog);
+            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "CsvEnabled", CsvEnabled);
+            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "CsvMaxRows", CsvMaxRows);
+            changed |= MigrateIfNew(file, existingBefore, "Probe", "Enabled", ProbeEnabled);
+            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "Enabled", FallbackSmoothEnabled);
+            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "MaxOffsetMeters", FallbackMaxOffsetMeters);
+            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "HalfLifeMs", FallbackHalfLifeMs);
+            changed |= MigrateIfNew(file, existingBefore, "Handshake", "IntervalSeconds", HandshakeIntervalSeconds);
+            changed |= MigrateIfNew(file, existingBefore, "Handshake", "TimeoutSeconds", HandshakeTimeoutSeconds);
+            changed |= MigrateIfNew(file, existingBefore, "Handshake", "EntityRescanSeconds", EntityRescanSeconds);
+            changed |= MigrateIfNew(file, existingBefore, "Coord", "SendHz", CoordSendHz);
+            // v0.1.3：旧 Safety.MaxSnapDistanceMeters 语义改为事件姿态借用距离
+            changed |= MigrateIfNew(file, existingBefore, "Safety", "MaxSnapDistanceMeters", MaxEventPoseDistanceMeters);
+            changed |= MigrateIfNew(file, existingBefore, "Safety", "CircuitMaxFailures", CircuitMaxFailures);
+            changed |= MigrateIfNew(file, existingBefore, "Safety", "CircuitWindowSeconds", CircuitWindowSeconds);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "FontSize", HudFontSize);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "BackgroundAlpha", HudBackgroundAlpha);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "OffsetX", HudOffsetX);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "OffsetY", HudOffsetY);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "AlwaysShow", HudAlwaysShow);
+            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "ChangeVisibleSeconds", HudChangeVisibleSeconds);
+            // 已废弃不再迁移：Handover.SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds,
+            // Safety.MaxCorrectionSpeed（随旧段删除）。
+
+            // 清理 v0.1.3 前未发布的中文配置页遗留项（旧中文键不再绑定）
+            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "启用软切换");
+            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "收敛阈值（米）");
+            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "收敛超时（秒）");
+            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大修正速度（米/秒）");
+            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大对齐距离（米）");
+
+            for (int i = 0; i < existingBefore.Count; i++)
+            {
+                if (IsLegacySection(existingBefore[i].Section))
+                {
+                    changed |= file.Remove(existingBefore[i]);
+                }
+            }
+
+            if (changed)
+            {
+                file.Save();
+            }
+        }
+
+        private static bool MigrateIfNew<T>(ConfigFile file, List<ConfigDefinition> existingBefore,
+            string oldSection, string oldKey, ConfigEntry<T> entry)
+        {
+            if (existingBefore.Contains(entry.Definition))
+            {
+                return false;
+            }
+            ConfigEntry<T> oldEntry;
+            if (!file.TryGetEntry<T>(oldSection, oldKey, out oldEntry))
+            {
+                return false;
+            }
+            entry.Value = oldEntry.Value;
+            return true;
+        }
+
+        private static bool RemoveIfPresent(ConfigFile file, List<ConfigDefinition> existingBefore,
+            string section, string key)
+        {
+            ConfigDefinition def = new ConfigDefinition(section, key);
+            if (!existingBefore.Contains(def))
+            {
+                return false;
+            }
+            return file.Remove(def);
+        }
+
+        private static bool IsLegacySection(string section)
+        {
+            for (int i = 0; i < LegacySections.Length; i++)
+            {
+                if (LegacySections[i] == section)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

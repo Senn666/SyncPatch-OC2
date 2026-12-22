@@ -10,11 +10,11 @@ using UnityEngine;
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// 主机侧权威操作（B1 定案 + v0.1.1 朝向/事件姿态）：
+    /// 主机侧权威辅助（v0.1.3 按需介入）：
     /// - 归属校验：实体对应的 ServerChefSynchroniser.m_Owner == 消息来源 sessionUser
-    /// - 物理对齐：把 chef 刚体对齐到客机自报坐标与朝向，限速 + 限距防瞬移
-    /// - 事件瞬间对齐：原版 OnChefEvent 处理前把姿态对齐到客机上报的事件瞬间姿态
-    /// 不改 BuildMessageForRecipient：对齐后原版逻辑自然从刚体读新位置下发。
+    /// - 只读偏差测量：主机原版模拟位置与客机上报位置的距离（不再硬对齐、不写刚体）
+    /// - 事件瞬间姿态借用：原版 OnChefEvent 处理前临时写入客机事件瞬间位姿，调用返回后立刻还原
+    /// 不改 BuildMessageForRecipient、不改物品判定：位置与朝向均沿用原版模拟作为显示路径。
     /// </summary>
     internal static class HostAuthority
     {
@@ -25,6 +25,20 @@ namespace SyncPatchOC2.Net
         private static FieldInfo s_ControlsEntityField;
         private static bool s_ControlsEntityLookedUp;
         private static CircuitBreaker s_Circuit;
+
+        /// <summary>事件姿态借用快照：Prefix 保存原值并临时写入，Postfix 按原值还原。</summary>
+        public struct PoseBorrow
+        {
+            public bool Active;
+            public GameObject Go;
+            public Vector3 TransformPosition;
+            public Quaternion TransformRotation;
+            public bool HasRigidbody;
+            public Rigidbody Rb;
+            public Vector3 RbPosition;
+            public Quaternion RbRotation;
+            public Vector3 RbVelocity;
+        }
 
         public static void Initialise(LogRouter log, CircuitBreaker circuit)
         {
@@ -83,7 +97,7 @@ namespace SyncPatchOC2.Net
             }
         }
 
-        /// <summary>v0.1.1：读取主机侧 ServerPlayerControlsImpl_Default 的实体 ID（m_entityID）。</summary>
+        /// <summary>读取主机侧 ServerPlayerControlsImpl_Default 的实体 ID（m_entityID）。</summary>
         public static uint GetControlsEntityId(ServerPlayerControlsImpl_Default instance)
         {
             try
@@ -111,12 +125,10 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 物理对齐（B1）：距离在安全阈值内直接 MovePosition 到自报坐标（客机权威必须精确跟随，
-        /// 限速只用于超距追赶，防止正常移动下永远追不上）。超距时限速逼近，防瞬移穿墙。
-        /// v0.1.1：同时对齐朝向（Forward）。返回对齐后的剩余偏差（米），供软切换收敛判断；-1 表示对齐失败。
+        /// 只读测量：主机原版模拟位置与客机上报位置的偏差（米），供残差诊断与漂移看门狗；
+        /// 不写任何刚体/Transform。实体不存在返回 -1。
         /// </summary>
-        public static float ApplyPosition(uint entityId, Vector3 targetPosition, Vector3 targetVelocity,
-                                          Vector3 targetForward, PluginConfig config)
+        public static float GetResidualDistance(uint entityId, Vector3 reportedPosition)
         {
             try
             {
@@ -125,59 +137,35 @@ namespace SyncPatchOC2.Net
                 {
                     return -1f;
                 }
-
                 Rigidbody rb = entry.m_GameObject.GetComponent<Rigidbody>();
-                if (rb == null)
-                {
-                    return -1f;
-                }
-
-                Vector3 current = rb.position;
-                float distance = (targetPosition - current).magnitude;
-                float maxSnap = Mathf.Max(0.1f, config.MaxSnapDistanceMeters.Value);
-                float maxSpeed = Mathf.Max(0.1f, config.MaxCorrectionSpeed.Value);
-
-                if (distance > maxSnap)
-                {
-                    // 超距：限速逼近，防瞬移穿墙；本轮不视为收敛
-                    float maxStep = maxSpeed * Time.fixedDeltaTime;
-                    rb.MovePosition(Vector3.MoveTowards(current, targetPosition, maxStep));
-                    ApplyRotation(entry.m_GameObject, rb, targetForward);
-                    return distance;
-                }
-
-                // 安全阈值内：精确对齐到客机自报坐标（客机权威）
-                rb.MovePosition(targetPosition);
-                if (targetVelocity.sqrMagnitude > 0f)
-                {
-                    rb.velocity = Vector3.ClampMagnitude(targetVelocity, maxSpeed);
-                }
-                ApplyRotation(entry.m_GameObject, rb, targetForward);
-                return 0f;
+                Vector3 current = rb != null ? rb.position : entry.m_GameObject.transform.position;
+                return (reportedPosition - current).magnitude;
             }
             catch (Exception ex)
             {
                 if (s_Log != null)
                 {
-                    s_Log.Debug("物理对齐异常：" + ex.GetType().Name + " " + ex.Message);
+                    s_Log.Debug("偏差测量异常：" + ex.GetType().Name + " " + ex.Message);
                 }
                 if (s_Circuit != null)
                 {
-                    s_Circuit.Record("host.align", ex);
+                    s_Circuit.Record("host.residual", ex);
                 }
                 return -1f;
             }
         }
 
         /// <summary>
-        /// v0.1.1 事件瞬间对齐：主机在原版 OnChefEvent 处理前，把主机侧角色姿态对齐到
-        /// 客机上报的事件瞬间姿态（位置 + 朝向）。原版判定在同一调用栈内读取 transform，
-        /// 因此这里直接写 transform（同帧立即生效）；超距则退回 ApplyPosition 限速防瞬移并返回 false。
-        /// 只提供与原版一致的位姿输入，不改物品判定逻辑。
+        /// 事件瞬间姿态借用（Prefix）：在原版 OnChefEvent 执行前，临时把主机侧角色位姿写为
+        /// 客机按下瞬间的位置/速度/朝向，使原版放置/投掷判定按客机瞬间姿态计算。
+        /// 距离超过 MaxEventPoseDistanceMeters 时不借用（返回 false，保留原版输入）。
+        /// 成功后由 EndEventPoseBorrow 在 OnChefEvent 返回时立刻还原。
         /// </summary>
-        public static bool ApplyEventPose(uint entityId, Vector3 targetPosition, Vector3 targetVelocity,
-                                          Vector3 targetForward, PluginConfig config)
+        public static bool TryBeginEventPoseBorrow(uint entityId, Vector3 targetPosition, Vector3 targetVelocity,
+                                                   Vector3 targetForward, PluginConfig config,
+                                                   out PoseBorrow borrow)
         {
+            borrow = default(PoseBorrow);
             try
             {
                 EntitySerialisationEntry entry = EntitySerialisationRegistry.GetEntry(entityId);
@@ -189,58 +177,104 @@ namespace SyncPatchOC2.Net
                 GameObject go = entry.m_GameObject;
                 Rigidbody rb = go.GetComponent<Rigidbody>();
                 Vector3 current = rb != null ? rb.position : go.transform.position;
-                float distance = (targetPosition - current).magnitude;
-                float maxSnap = Mathf.Max(0.1f, config.MaxSnapDistanceMeters.Value);
-
-                if (distance > maxSnap)
+                float maxDistance = Mathf.Max(0.1f, config.MaxEventPoseDistanceMeters.Value);
+                if ((targetPosition - current).magnitude > maxDistance)
                 {
-                    // 超距不硬拉：沿用周期对齐的限速路径，本轮事件不用这份姿态
-                    ApplyPosition(entityId, targetPosition, targetVelocity, targetForward, config);
                     return false;
                 }
 
-                if (rb != null)
+                Quaternion targetRotation;
+                bool hasForward = targetForward.sqrMagnitude > 1e-6f;
+                if (hasForward)
+                {
+                    targetRotation = Quaternion.LookRotation(targetForward.normalized, Vector3.up);
+                }
+                else
+                {
+                    targetRotation = go.transform.rotation;
+                }
+
+                borrow.Go = go;
+                borrow.TransformPosition = go.transform.position;
+                borrow.TransformRotation = go.transform.rotation;
+                if (rb != null && !rb.isKinematic)
+                {
+                    borrow.HasRigidbody = true;
+                    borrow.Rb = rb;
+                    borrow.RbPosition = rb.position;
+                    borrow.RbRotation = rb.rotation;
+                    borrow.RbVelocity = rb.velocity;
+                }
+                borrow.Active = true;
+
+                go.transform.position = targetPosition;
+                if (hasForward)
+                {
+                    go.transform.rotation = targetRotation;
+                }
+                if (rb != null && !rb.isKinematic)
                 {
                     rb.position = targetPosition;
-                    if (targetVelocity.sqrMagnitude > 0f)
+                    if (hasForward && !rb.freezeRotation)
                     {
-                        float maxSpeed = Mathf.Max(0.1f, config.MaxCorrectionSpeed.Value);
-                        rb.velocity = Vector3.ClampMagnitude(targetVelocity, maxSpeed);
+                        rb.rotation = targetRotation;
                     }
+                    rb.velocity = targetVelocity;
                 }
-                go.transform.position = targetPosition;
-                ApplyRotation(go, rb, targetForward);
                 return true;
             }
             catch (Exception ex)
             {
+                borrow = default(PoseBorrow);
                 if (s_Log != null)
                 {
-                    s_Log.Debug("事件姿态对齐异常：" + ex.GetType().Name + " " + ex.Message);
+                    s_Log.Debug("事件姿态借用异常：" + ex.GetType().Name + " " + ex.Message);
                 }
                 if (s_Circuit != null)
                 {
-                    s_Circuit.Record("host.event_pose", ex);
+                    s_Circuit.Record("host.event_pose.borrow", ex);
                 }
                 return false;
             }
         }
 
-        /// <summary>朝向对齐：直接写 transform（同帧可读），刚体非运动学同步写 rb.rotation。</summary>
-        private static void ApplyRotation(GameObject go, Rigidbody rb, Vector3 forward)
+        /// <summary>事件姿态还原（Postfix）：把 Prefix 保存的主机原值写回，其它状态不动。</summary>
+        public static void EndEventPoseBorrow(ref PoseBorrow borrow)
         {
-            if (forward.sqrMagnitude < 1e-6f)
+            if (!borrow.Active)
             {
                 return;
             }
-            Quaternion target = Quaternion.LookRotation(forward.normalized, Vector3.up);
-            if (go != null)
+            try
             {
-                go.transform.rotation = target;
+                GameObject go = borrow.Go;
+                if (go != null)
+                {
+                    go.transform.position = borrow.TransformPosition;
+                    go.transform.rotation = borrow.TransformRotation;
+                    Rigidbody rb = borrow.Rb;
+                    if (borrow.HasRigidbody && rb != null)
+                    {
+                        rb.position = borrow.RbPosition;
+                        rb.rotation = borrow.RbRotation;
+                        rb.velocity = borrow.RbVelocity;
+                    }
+                }
             }
-            if (rb != null && !rb.isKinematic && !rb.freezeRotation)
+            catch (Exception ex)
             {
-                rb.rotation = target;
+                if (s_Log != null)
+                {
+                    s_Log.Warn("事件姿态还原异常：" + ex.GetType().Name + " " + ex.Message);
+                }
+                if (s_Circuit != null)
+                {
+                    s_Circuit.Record("host.event_pose.restore", ex);
+                }
+            }
+            finally
+            {
+                borrow.Active = false;
             }
         }
     }

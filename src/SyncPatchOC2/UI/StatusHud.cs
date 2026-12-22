@@ -7,20 +7,23 @@ using UnityEngine;
 namespace SyncPatchOC2.UI
 {
     /// <summary>
-    /// U1-U5 状态徽标（IMGUI）：左下角小字，SyncPatch 白色前缀 + 状态词分色。
-    /// 三态：未启用（黄，补丁关）/ 未生效（红，已启用但未就绪/收敛，含熔断）/ 生效中（绿）。
+    /// 状态徽标（IMGUI）：左下角小字，SyncPatch 白色前缀 + 状态词分色。
+    /// v0.1.3 三态：未开启（黄，补丁关）/ 监测中（青蓝，已启用且正常待命/按需监测）/
+    /// 干预中（绿，本机或至少一个客机正在干预）。
+    /// 开关开但通道未就绪 / 握手未建立 / 熔断：文字保持所属态、颜色变红（已退回原版降级）。
     /// 始终显示；AlwaysShow=false 时状态变化后显示数秒再隐藏。
     /// 只读，不改游戏行为；字号/透明度/偏移/显示模式全部配置化。
     /// </summary>
     internal sealed class StatusHud
     {
         private const string Prefix = "SyncPatch";
-        private const string TextDisabled = "未启用";
-        private const string TextInactive = "未生效";
-        private const string TextActive = "生效中";
+        private const string TextDisabled = "未开启";
+        private const string TextMonitoring = "监测中";
+        private const string TextIntervening = "干预中";
 
         private const string ColorPrefix = "<color=#FFFFFF>";
         private const string ColorYellow = "<color=#FFD54A>";
+        private const string ColorCyan = "<color=#4FC3F7>";
         private const string ColorRed = "<color=#FF5252>";
         private const string ColorGreen = "<color=#69F0AE>";
         private const string ColorEnd = "</color>";
@@ -89,52 +92,48 @@ namespace SyncPatchOC2.UI
 
         private string BuildMarkup()
         {
-            string state;
-            string color;
-
-            // 优先级：熔断 > 补丁关 > 未就绪/降级 > 生效
-            if (PatchRuntime.IsTripped)
+            // 总开关优先：关闭=未开启（黄），不看其他状态
+            if (!_config.PatchEnabled.Value)
             {
-                state = TextInactive;
-                color = ColorRed;
-            }
-            else if (!_config.PatchEnabled.Value)
-            {
-                state = TextDisabled;
-                color = ColorYellow;
-            }
-            else if (!PatchRuntime.IsInstalled || !PatchRuntime.IsChannelReady)
-            {
-                state = TextInactive;
-                color = ColorRed;
-            }
-            else if (IsEffective())
-            {
-                state = TextActive;
-                color = ColorGreen;
-            }
-            else
-            {
-                state = TextInactive;
-                color = ColorRed;
+                return ColorPrefix + Prefix + ColorEnd + " " + ColorYellow + TextDisabled + ColorEnd;
             }
 
-            return ColorPrefix + Prefix + ColorEnd + " " + color + state + ColorEnd;
-        }
-
-        /// <summary>主机需有客机握手并收敛才算生效；客机需已握手+收敛。</summary>
-        private static bool IsEffective()
-        {
+            bool degraded = PatchRuntime.IsTripped || !PatchRuntime.IsInstalled || !PatchRuntime.IsChannelReady;
+            bool intervening = false;
             string role = PatchRuntime.RoleName;
-            if (role == "Server")
+            if (!degraded)
             {
-                return PatchRuntime.IsServerEffective;
+                if (role == "Server")
+                {
+                    intervening = PatchRuntime.IsServerIntervening;
+                }
+                else if (role == "Client")
+                {
+                    if (!PatchRuntime.IsClientLinked)
+                    {
+                        // 握手/心跳未建立：已启用但未接通主机 → 文字仍为监测中、变红
+                        degraded = true;
+                    }
+                    else
+                    {
+                        intervening = PatchRuntime.IsClientIntervening;
+                    }
+                }
+                else
+                {
+                    degraded = true;
+                }
             }
-            if (role == "Client")
+
+            if (degraded)
             {
-                return PatchRuntime.IsClientEffective;
+                return ColorPrefix + Prefix + ColorEnd + " " + ColorRed + TextMonitoring + ColorEnd;
             }
-            return false;
+            if (intervening)
+            {
+                return ColorPrefix + Prefix + ColorEnd + " " + ColorGreen + TextIntervening + ColorEnd;
+            }
+            return ColorPrefix + Prefix + ColorEnd + " " + ColorCyan + TextMonitoring + ColorEnd;
         }
 
         private void EnsureStyle()

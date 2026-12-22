@@ -149,8 +149,8 @@ namespace SyncPatchOC2.Patch
             {
                 return false;
             }
-            // 正常生效路径不启用；熔断降级时即使残留 acked/converged 也视为未生效（RunCorrection 已放行原版）
-            if (!PatchRuntime.IsTripped && PatchRuntime.IsClientEffective)
+            // 干预期客机本身不回弹，不启用；监测期（原版运行）或降级期可选平滑兜底
+            if (!PatchRuntime.IsTripped && PatchRuntime.IsClientIntervening)
             {
                 return false;
             }

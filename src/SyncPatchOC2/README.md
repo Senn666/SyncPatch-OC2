@@ -35,38 +35,61 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 ## 配置段一览
 
-生成于 `BepInEx/config/`（首次运行后可见）。补丁默认关闭、徽标常驻：
+生成于 `BepInEx/config/com.senn.oc2.syncpatch.cfg`（首次运行后可见）。补丁默认关闭、徽标常驻；
+配置管理器（F1）中按以下中文分组显示（共 7 段）：
 
-| 段 | 关键项 | 默认 | 含义 |
+| 段 | 配置项 | 默认 | 含义 |
 |---|---|---|---|
-| General | PatchEnabled | false | 主开关；关时行为与原版一致；运行中切换即时生效 |
-| Diagnostics | Enabled / VerboseLog / CsvEnabled / CsvMaxRows | true / false / true / 5000 | 本地日志与 CSV 诊断 |
-| Handshake | IntervalSeconds / TimeoutSeconds / EntityRescanSeconds | 1 / 3 / 1 | hello/heartbeat 握手、心跳超时、换关实体重探测（无独立开关，随主开关） |
-| Coord | SendHz | 10 | 坐标 + 朝向持续上报频率（Hz，夹在 2–30）；事件瞬间补发不受此限 |
-| Handover | SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds | true / 0.2 / 2 | 软切换收敛阈值与超时 |
-| Safety | MaxCorrectionSpeed / MaxSnapDistanceMeters / CircuitMaxFailures / CircuitWindowSeconds | 6 / 2.5 / 8 / 60 | 对齐限速限距、熔断阈值 |
-| Probe | Enabled | true | 只读交互逻辑延迟探针（写 CSV，不改行为） |
-| FallbackSmooth | Enabled / MaxOffsetMeters / HalfLifeMs | false / 0.38 / 36 | 降级兜底表现层平滑（默认关闭） |
-| StatusHud | FontSize / BackgroundAlpha / OffsetX / OffsetY / AlwaysShow / ChangeVisibleSeconds | 14 / 0 / 20 / 20 / true / 3 | 左下角状态徽标 |
+| 基础 | 启用补丁 | false | 总开关；关时完全按原版运行；配置管理器中切换即时生效 |
+| 诊断 | 启用诊断 / 详细日志 / 输出诊断表 / 诊断表最大行数 / 交互延迟探针 | true / false / true / 5000 / true | 本地日志、诊断 CSV、只读交互延迟探针 |
+| 连接 | 心跳间隔（秒） / 心跳超时（秒） / 实体重识别间隔（秒） / 坐标上报频率（Hz） | 1 / 3 / 1 / 10 | 握手心跳、超时降级、换关实体重识别、**干预期**位置+朝向上报（2–30Hz） |
+| 同步与保护 | 事件姿态最大借用距离（米） / 熔断次数 / 熔断窗口（秒） | 2.5 / 8 / 60 | 事件瞬间临时借用客机姿态的距离上限、异常熔断 |
+| 按需介入 | 常开模式 / 触发窗口（秒） / 触发次数 / 单次纠偏阈值（米） / 触发冷却（秒） / 最短介入（秒） / 交还稳定时长（秒） / 交还纠偏阈值（米） / 静止漂移阈值（米） / 漂移硬上限（米） / 漂移持续时间（秒） | false / 2 / 3 / 0.25 / 5 / 3 / 2 / 0.15 / 0.35 / 1.5 / 0.5 | 按需触发/交还/冷却、主机漂移看门狗；`常开模式=true` 则握手后一直干预（对照与验曲线用） |
+| 兜底平滑 | 启用兜底平滑 / 最大视觉偏移（米） / 偏移半衰期（毫秒） | false / 0.38 / 36 | 监测期或降级期的表现层兜底平滑（默认关闭） |
+| 状态徽标 | 字体大小 / 背景透明度 / 水平偏移（像素） / 垂直偏移（像素） / 始终显示 / 状态变化显示秒数 | 14 / 0 / 20 / 20 / true / 3 | 左下角状态文字 |
+
+> 旧英文段（`General` / `Diagnostics` / `Handshake` / `Coord` / `Handover` / `Safety` / `Probe` / `FallbackSmooth` / `StatusHud`）
+> 首次加载时自动迁移到对应中文键并移除；v0.1.3 之前未发布的旧中文键（同步与保护下的软切换/收敛等 5 项）也会被清理，无需手动处理。
 
 ## 状态徽标
 
-左下角 IMGUI 小字，始终显示：`SyncPatch` 白色前缀 + 状态词分色——
-黄=未启用（补丁关）、红=未生效、绿=生效中。
-生效判定：**主机需至少一个客机完成握手并收敛**；**客机需自身握手+收敛**。主机单独开房未握手时显示红，不虚报绿。
-客机重新握手（换关/重连导致本地实体变化）时，主机会清除该客机的旧收敛状态并等待重新收敛，
-两侧同步回到"未生效"、重新收敛后一起转绿；不会出现客机"未生效"而主机仍"生效中"。
-`AlwaysShow=false` 时改为状态变化后显示数秒再隐藏。
+左下角 IMGUI 小字，始终显示：`SyncPatch` 白色前缀 + 三态词分色——
+
+| 文案 | 颜色 | 条件 |
+|---|---|---|
+| `未开启` | 黄 | `基础 → 启用补丁=false` |
+| `监测中` | 青 `#4FC3F7` | 补丁开、按原版运行中（未介入） |
+| `干预中` | 绿 `#69F0AE` | 客户端当前正在干预；主机侧则有任一客机正在干预 |
+
+降级时文字仍为 `监测中`，但**转红 `#FF5252`**：通道未就绪、熔断触发、hook 未安装、客机握手/心跳应答丢失，或本机角色未知。
+`始终显示=false` 时改为状态变化后显示数秒再隐藏。
 
 > 配置生效方式：hook 随插件加载**常驻安装**，所有回调按开关放行原版。
-> 用配置管理器（F1 面板）修改 `PatchEnabled` **运行中即时生效**，无需重启：打开时重置握手并补接通道，
-> 关闭时立即放行原版并清理视觉偏移；`[FallbackSmooth] Enabled` 与其余数值项（字号、透明度、SendHz、心跳等）同样即时生效。
-> 若直接编辑磁盘上的 `.cfg` 文件，BepInEx 5 不监听文件变化，仍需**重启游戏**后才会读到新值。
+> 用配置管理器（F1 面板）修改 `基础 → 启用补丁` **运行中即时生效**，无需重启：打开即重置握手并接入通道，
+> 关闭即立即放行原版并清理视觉偏移；其余数值项（`按需介入` 阈值、`常开模式`、`兜底平滑` 等）同样即时生效。
+> 若直接编辑磁盘上的 `.cfg` 文件，BepInEx 5 不监听文件变化，仍需**重启游戏**后才读到新值。
+
+## 按需介入（v0.1.3，协议 v4）
+
+- **默认按需模式**（`常开模式=false`）：未触发时完全按原版运行——不发坐标、主机不写刚体位置，仿真曲线即原版曲线。
+  - 客机只读观察原版 `RunCorrection` 若不跳过会产生的纠偏距离；`触发窗口` 内单次 ≥ `单次纠偏阈值` 的纠偏达到 `触发次数` 即开始干预（`intervene_start reason=trigger`）。
+  - 干预期客机跳过原版纠正（`ShouldRunCorrection` 返回 false）并按 `坐标上报频率` 上报位置+朝向；主机**不做硬对齐**，继续用原版输入逐帧模拟来决定显示曲线，只缓存最近姿态并用 `residual` 只读测量偏差。
+  - 交还：纠偏量连续 `交还稳定时长` ≤ `交还纠偏阈值` 且已满 `最短介入` → 客机停止上报、恢复原版纠正（`intervene_end reason=handover`），进入 `触发冷却`；主机 1 秒收不到 coord 自动退出（`reason=idle`）。
+- **常开模式**（`常开模式=true`）：握手完成即干涉并持续上报，用于对照和验证曲线；被撤销后冷却结束会自动重新介入；不会主动交还。
+- **漂移看门狗（主机）**：发现以下任一情况立即撤销干预并 `Ack(Ready=false)`，客机收到后结束干预（`reason=revoked`）并冷却：
+  - 客机上报速度接近 0 持续 ≥ RTT+0.2 秒后，主机模拟与客机上报位置仍相差 > `静止漂移阈值`（`reason=static`）；
+  - 偏差 > `漂移硬上限` 持续 ≥ `漂移持续时间`（`reason=hard`）。
+  撤销后 2 秒内忽略在途坐标、心跳应答保持 `Ready=false`；CSV 记 `drift_revoke`。
+- 干预期坐标包携带朝向与事件标记；`Place` / `Throw` 消息发出瞬间补发一条事件姿态包（≥50ms 间隔）。
+  主机处理原版 `OnChefEvent` 前临时借用这份姿态（距离 ≤ `事件姿态最大借用距离`），原版方法返回后**立即还原**主机原值（`event_pose` 记 `matched=event|last;applied=1|0;lag_ms=...`）。
+  不改判定规则、不改分数与工序，也不解决交互响应延迟（见 `docs/roadmap.md` R6）。
+- 协议 `ProtocolVersion=4`：与 v0.1.2 及更早版本不互通，异版本包直接丢弃并限流记一次 `version_dropped`；**主机与所有客机必须全部升级到 v0.1.3**。
 
 ## 诊断 CSV
 
 `BepInEx/diagnostics.csv`：`time,role,entity,event,residual,seq,rtt,detail`。
-只记事件与偏差采样，不记坐标绝对值；超过 `CsvMaxRows` 覆盖重写。
+只记事件与偏差采样，不记坐标绝对值；超过 `诊断 → 诊断表最大行数` 时重写为最近的这些行。
+主要事件：`payload_registered` / `version_dropped` / `hello` / `rehandshake` / `ack` / `intervene_start` / `intervene_end` / `drift_revoke` / `residual` / `event_pose` / `align_failed` / `coord_rejected` / `packet_loss` / `heartbeat_timeout` / `ack_timeout` / `entity_changed` / `probe_client` / `probe_host`（详见 `docs/diagnostics.md`）。
 
 ## 交互逻辑延迟探针（只读）
 
@@ -75,19 +98,11 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 - 主机 CSV 事件 `probe_host`：detail=`action=...;proc_ms=...`（主机处理该交互事件耗时）。
 - 动作：`PickUp` / `Place` / `Take` / `Interact` / `TriggerInteract` / `Throw`。
 - 主机与客机时钟不同源，两侧各自记本地毫秒；用 `total_ms - proc_ms` 估算网络+排队部分。
-- 纯只读观察，不修改任何参数、返回值或游戏状态；`[Probe] Enabled=false` 或关 CSV 即停止记录。
-
-## 朝向与事件瞬间姿态对齐（v0.1.1，协议 v3）
-
-- `coord` 携带 `Forward`（角色朝向）与 `IsEvent` 标记；默认 10Hz 持续上报（`[Coord] SendHz`）。
-- 客机在 `Place` / `Throw` 消息发出瞬间补发一条 `IsEvent` 姿态包（不受 `SendHz` 限制，50ms 最小间隔）。
-- 主机每收到 `coord` 即对齐位置 + 朝向，并缓存该实体最近姿态；处理原版 `OnChefEvent` 前先把主机侧角色对齐到这份姿态，再让原版放置/投掷判定照常执行。
-- 只提供与原版一致的位姿输入：不改物品判定规则，不改分数与工序，也不解决交互响应延迟（按键到反馈仍走原版主机权威，见 `docs/roadmap.md` R6）。
-- CSV 新增 `event_pose` 行：`detail=action=...;matched=event|last;applied=1|0;lag_ms=...`。
+- 纯只读观察，不修改任何参数、返回值或游戏状态；`诊断 → 交互延迟探针=false` 或关 `输出诊断表` 即停止记录。
 
 ## 降级兜底表现层平滑（默认关闭）
 
-- 触发：`FallbackSmooth.Enabled=true` 且本机为客机、**当前未生效**（未握手 / 未收敛）；主机永不启用。
+- 触发：`兜底平滑 → 启用兜底平滑=true` 且本机为客机、**当前未处于干预期**（监测期 / 降级期）；主机永不启用。
 - 做法：FixedUpdate 前后只读差分检测纠正跳跃 → 误差按半衰期衰减、限幅 0.38m；
   仅在 `Camera.onPreCull` 临时偏移子物体 `Chef` 的 localPosition，`Camera.onPostRender` 立即还原。
 - 不写根位置 / 物理 / 速度 / 位置记录；`StatusHud` 仍按实际状态显示（不会因此变绿）。
@@ -97,8 +112,8 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 ## 当前阶段
 
-v0.1.1（协议 `ProtocolVersion=3`）：阶段 3 + 安全/诊断/UI 增强 + 交互逻辑延迟探针 + 降级兜底平滑 +
-朝向与事件瞬间姿态对齐。Example 通道双向握手、归属校验、位置+朝向对齐、软切换跳过回弹；
-心跳超时降级、换关实体重探测、错误熔断；CSV 诊断与 seq/RTT/丢包、交互延迟探针；状态徽标；
-降级期可选表现层兜底（默认关闭）。**协议 v3 不兼容旧版：主机与已安装客机必须同版本，否则直接丢弃旧包。**
-**全部运行时行为待私人联机实测**（无第二设备）。
+v0.1.3（协议 `ProtocolVersion=4`）：阶段 3 + 按需介入（默认原版运行，检测到反复回弹才临时介入、稳定即交还）+
+主机漂移看门狗撤销 + 事件瞬间临时借用姿态并在返回时还原 + 三态状态徽标（未开启 / 监测中 / 干预中）+
+中文配置页（7 段）+ 诊断/探针/降级兜底平滑（默认关闭）+ 主开关运行中即时生效（hook 常驻）。
+**协议 v4 不兼容 v0.1.2 及更早版本：主机与所有客机必须同版本，否则直接丢弃旧包。**
+**全部运行时行为待私人联机实测**（无第二设备；常开模式与按需模式均需实测验证曲线与看门狗阈值）。
