@@ -54,7 +54,6 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<float> MinInterventionSeconds;
         public readonly ConfigEntry<float> HandoverStableSeconds;
         public readonly ConfigEntry<float> HandoverMaxCorrectionMeters;
-        public readonly ConfigEntry<float> DriftStaticMeters;
         public readonly ConfigEntry<float> DriftHardMeters;
         public readonly ConfigEntry<float> DriftHardSeconds;
 
@@ -68,6 +67,8 @@ namespace SyncPatchOC2.Config
 
         public PluginConfig(ConfigFile file)
         {
+            // 确保磁盘上已有配置已读入，否则 file.Keys 为空会导致旧键迁移/清理整体失效。
+            file.Reload();
             List<ConfigDefinition> existingBefore = new List<ConfigDefinition>(file.Keys);
 
             PatchEnabled = file.Bind("基础", "启用补丁", false,
@@ -123,11 +124,9 @@ namespace SyncPatchOC2.Config
                 "按需模式中，纠偏量连续不超过\"交还纠偏阈值\"达到该时长才交还原版。");
             HandoverMaxCorrectionMeters = file.Bind("按需介入", "交还纠偏阈值（米）", 0.15f,
                 "按需模式中，原版若未被跳过会产生的纠偏量不超过该值才计入交还稳定时长。");
-            DriftStaticMeters = file.Bind("按需介入", "静止漂移阈值（米）", 0.35f,
-                "主机看门狗：客机上报速度接近 0 持续达到 RTT+0.2 秒后，主机模拟与客机上报位置仍相差超过该值则撤销干预。");
             DriftHardMeters = file.Bind("按需介入", "漂移硬上限（米）", 1.5f,
-                "主机看门狗：主机模拟与客机上报位置相差超过该值并持续达到\"漂移持续时间\"则撤销干预。");
-            DriftHardSeconds = file.Bind("按需介入", "漂移持续时间（秒）", 0.5f,
+                "主机看门狗：主机模拟与客机上报位置相差超过该值并持续达到\"漂移超限时长\"则撤销干预（仅在残余偏差极大且长时间不回落时兜底，正常停步滞后不会触发）。");
+            DriftHardSeconds = file.Bind("按需介入", "漂移超限时长（秒）", 3f,
                 "超过漂移硬上限需持续的时长，之后撤销干预并通知客机恢复原版纠正。");
 
             HudFontSize = file.Bind("状态徽标", "字体大小", 14,
@@ -183,6 +182,10 @@ namespace SyncPatchOC2.Config
             changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "收敛超时（秒）");
             changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大修正速度（米/秒）");
             changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大对齐距离（米）");
+
+            // v0.1.4：看门狗仅保留极宽硬上限兜底，移除静止漂移判据
+            changed |= RemoveIfPresent(file, existingBefore, "按需介入", "静止漂移阈值（米）");
+            changed |= RemoveIfPresent(file, existingBefore, "按需介入", "漂移持续时间（秒）");
 
             for (int i = 0; i < existingBefore.Count; i++)
             {

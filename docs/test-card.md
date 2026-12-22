@@ -1,4 +1,4 @@
-# 实测测试卡（v0.1.3 · 协议 v4）
+# 实测测试卡（v0.1.4 · 协议 v4）
 
 > 目的：两台机器完成一次有据可查的实测，验证「按需介入」是否成立（默认原版曲线，检测到反复回弹才临时介入、稳定即交还），
 > 并为后续对照收集基线。
@@ -10,7 +10,7 @@
 | 项 | 要求 |
 |---|---|
 | 机器 | 两台 Windows PC（主机=Host，客机=Client），Steam 正版 Overcooked! 2，**版本一致** |
-| 依赖 | 两台均装 BepInEx 5 x86；**主机与所有客机必须全部使用 v0.1.3（协议 v4）**；产物置于 `Overcooked! 2\BepInEx\plugins\SyncPatchOC2\SyncPatchOC2.dll`（BepInEx 会递归加载 plugins 子目录） |
+| 依赖 | 两台均装 BepInEx 5 x86；**主机与所有客机必须全部使用 v0.1.4（协议 v4）**；产物置于 `Overcooked! 2\BepInEx\plugins\SyncPatchOC2\SyncPatchOC2.dll`（BepInEx 会递归加载 plugins 子目录） |
 | 配置 | `Overcooked! 2\BepInEx\config\com.senn.oc2.syncpatch.cfg`（首次启动后自动生成） |
 | 对时 | 两机系统时间同步（NTP 或手动），误差 < 1 秒；否则跨机时间线对不上 |
 | 网络 | 默认真实网络；T4 延迟注入需要限速工具（可选，本机不强制） |
@@ -18,14 +18,14 @@
 **启动自检**（每台机各做一次）
 1. 清掉旧 `BepInEx\diagnostics.csv`（重命名归档）。
 2. 启动游戏到主菜单，徽标左下角出现黄色 `SyncPatch 未开启`（默认配置）。
-3. 看 `BepInEx\LogOutput.log` 含 `[SyncPatchOC2] v0.1.3 已加载`（两台必须同版本；协议 v4 与 v0.1.2 及更早不互通，旧包会直接丢弃并记 `version_dropped`）。
+3. 看 `BepInEx\LogOutput.log` 含 `[SyncPatchOC2] v0.1.4 已加载`（两台必须同版本；协议 v4 与 v0.1.2 及更早不互通，旧包会直接丢弃并记 `version_dropped`）。
 4. 确认 `com.senn.oc2.syncpatch.cfg` 已生成且含 基础 / 诊断 / 连接 / 同步与保护 / 按需介入 / 兜底平滑 / 状态徽标 七段中文配置（`连接 → 坐标上报频率（Hz）` 默认 10，`按需介入 → 常开模式` 默认 false）；旧英文段与旧中文遗留键会自动迁移/清理。
 
 **A/B 对照与测试配置**
 - 原版基线组（T0）：`基础 → 启用补丁=false`（默认），跑一局记录体感。
 - 按需补丁组（T1–T6 默认）：两台都改 `基础 → 启用补丁=true`，其余保持默认
   （常开模式=false、触发窗口 2s、触发次数 3、单次纠偏阈值 0.25m、单次冷却 5s、最短介入 3s、
-  交还稳定时长 2s、交还纠偏阈值 0.15m、静止漂移阈值 0.35m、漂移硬上限 1.5m、漂移持续时间 0.5s）。
+  交还稳定时长 2s、交还纠偏阈值 0.15m、漂移硬上限 1.5m、漂移超限时长 3s）。
 - 常开对照组（T3c）：两台都改 `按需介入 → 常开模式=true`，握手后立刻持续干预，用于**验证各视角曲线全程平滑**。
 - **切换方式**：用配置管理器（F1 面板）改开关/阈值，运行中即时生效、无需重启（打开 `启用补丁` 即重置握手并接入，关闭即放行原版）；
   若直接编辑磁盘 cfg 文件，仍需重启两台游戏才能读到（BepInEx 5 不监听磁盘 cfg 变化）。
@@ -43,9 +43,9 @@
 | T3b | 投掷/放置落点（干预期） | 在 T3a 或 T3c 的**干预中**状态，客机持物朝目标放置 5 次、投掷 5 次，含走动中与转身瞬间各若干；主机观察落点与方向 | 落点/方向与客机按下瞬间一致；主机 CSV 出现 `event_pose` 行，detail=`action=...;matched=event|last;applied=1|0;lag_ms=...` | 不再出现明显错位（从别处飞出/闪到别桌/左右方向偏）；`matched=event` 为主，`applied=1` 占绝大多数 |
 | T3c | 常开模式曲线对照 | 两台改 `按需介入 → 常开模式=true`（可运行中 F1 切换），重开一局跑 10 分钟 | 握手后客机立即 `干预中`（绿），主机收到首个 `coord` 后也 `干预中`；主机持续按原版输入模拟（不硬对齐） | 全程两侧绿 `干预中`；**客机与主机视角的移动曲线均平滑无台阶/不闪现**；CSV 无 `converged*` 旧事件，`residual` 2Hz 有基线；`intervene_start reason=always_on` |
 | T4 | 延迟注入（可选，R1 输入） | 客机侧限速/加延迟：100ms → 150ms → 200ms，每档 5 分钟（各在常开或按需触发后记录） | 仍应无回弹/无台阶；记录各档 `residual` 与 `rtt` 分布 | 每档结束时 `residual` p50/p95、`rtt` p50 有记录；`ack_timeout` 不因延迟高（<200ms）而出现 |
-| T5 | 断网 5 秒（降级 + 看门狗） | 对局中让客机断网 5 秒（拔网线/防火墙临时拦截/丢包工具 100% 丢 5 秒）后恢复；若整局被 Steam 踢出也有效，记录即可 | 主机侧出现 `heartbeat_timeout`（及该用户的 `intervene_end reason=timeout`）或客机 `ack_timeout`，徽标转红 `监测中`；恢复后重新握手回青蓝（或再次触发转绿） | 降级可观测、有记录；若游戏掉线则记为"Steam 先断，结论受限" |
+| T5 | 断网 5 秒（降级） | 对局中让客机断网 5 秒（拔网线/防火墙临时拦截/丢包工具 100% 丢 5 秒）后恢复；若整局被 Steam 踢出也有效，记录即可 | 主机侧出现 `heartbeat_timeout`（及该用户的 `intervene_end reason=timeout`）或客机 `ack_timeout`，徽标转红 `监测中`；恢复后重新握手回青蓝（或再次触发转绿） | 降级可观测、有记录；若游戏掉线则记为"Steam 先断，结论受限" |
 | T6 | 换关/切场景 | 打完一关结算进入下一关 | 客机 CSV 出现 `entity_changed`（`old=` 旧 ID）；重新 `ack`；若在干预中另记 `intervene_end reason=entity_changed`；徽标短暂红后回青蓝/按需转绿 | 新关进关后 3 秒内链路恢复；无 `coord_rejected`/`align_failed` 暴增 |
-| T7 | 漂移看门狗验证（可选） | 常开模式下临时调低 `按需介入 → 漂移硬上限（米）`=0.2、`漂移持续时间（秒）`=0.2（或注入较强延迟/丢包制造漂移），观察 CSV 与徽标 | 主机记 `drift_revoke`（detail 含 `reason=static|hard;residual=...;rtt_ms=...;...`），下发 `Ack(Ready=false)`；客机 `intervene_end reason=revoked`，转回青蓝 `监测中` 并恢复原版纠正；冷却后常开会自动重新介入 | 撤销/恢复链路可观测；2 秒撤销窗口内无主机硬对齐；结束后记得把阈值改回默认 |
+| T7 | 漂移看门狗验证（可选） | 常开模式下临时调低 `按需介入 → 漂移硬上限（米）`=0.2、`漂移超限时长（秒）`=0.2（或注入较强延迟/丢包制造漂移），观察 CSV 与徽标 | 主机记 `drift_revoke`（detail 含 `reason=hard;residual=...;rtt_ms=...;hard_s=...;user=...`），下发 `Ack(Ready=false)`；客机 `intervene_end reason=revoked`，转回青蓝 `监测中` 并恢复原版纠正；冷却后常开会自动重新介入 | 撤销/恢复链路可观测；2 秒撤销窗口内无主机硬对齐；结束后记得改回 1.5 / 3 |
 | T8 | 收尾归档 | 退出游戏，把两台 `diagnostics.csv`、`LogOutput.log` 复制到 `local/measurements/<日期>/` 重命名 | `host.csv` / `client.csv` / `host-log.txt` / `client-log.txt` 齐全 | 文件齐全、可打开 |
 
 > 若任一步出现过不了的现象，停下、不要继续后面的场景，先按 §3 记录异常再决定继续还是上报。
@@ -61,13 +61,13 @@
 | event | 哪侧记 | 含义 | 正常表现 | 异常意味着 |
 |---|---|---|---|---|
 | `payload_registered` | 两侧 | Example 通道注册成功（detail=`v4`） | 启动/进多人后各 1 次 | 未出现 = 通道未接入 |
-| `version_dropped` | 两侧 | 收到异版本包并丢弃（detail=`peer=vX`） | 0（全员 v0.1.3 时） | >0 = 有人没更新到 v0.1.3，**先统一版本** |
+| `version_dropped` | 两侧 | 收到异版本包并丢弃（detail=`peer=vX`） | 0（全员 v0.1.4 时） | >0 = 有人没更新到 v0.1.4，**先统一版本** |
 | `hello` | 主机 | 收到客机 hello（detail=玩家名） | 每次进关/重连后出现 | 缺失 = 客机没发/没送达 |
 | `ack` | 客机 | 收到主机 ack，握手完成 | 进关后 ≤2 秒，每次握手一次 | 缺失或频繁重复 = 链路不稳 |
 | `rehandshake` | 主机 | 客机重新握手，清除旧干预/撤销状态（detail 含原状态） | 换关/重连时出现 | 对局中频繁出现 = 重探测误判 |
 | `intervene_start` | 客机/主机 | 客机：`reason=trigger;hits=..;window_s=..;dist=..` 或 `always_on`；主机：首次收到该客机干预期 coord（`user=...`） | 按需触发时或常开握手后；主机滞后一个往返 | 常开模式下未出现 = 未接通；按需模式下频繁出现/消失 = 阈值需调 |
-| `intervene_end` | 客机/主机 | 客机：`reason=handover;stable_s=..;dist=..` / `revoked` / `timeout` / `entity_changed`；主机：`reason=idle|timeout;user=...` | 按需交还 `handover`；主机 1 秒无 coord 见 `idle` | 频繁 `revoked` = 看门狗误判或真实漂移；`timeout` 与网络事件一致 |
-| `drift_revoke` | 主机 | 漂移看门狗撤销干预（detail=`reason=static|hard;residual=...;rtt_ms=...;static_s/hard_s=...;user=...`） | 正常对局 0 | >0 = 主机模拟与客机上报位置分叉到阈值，需看当时 residual 与网络 |
+| `intervene_end` | 客机/主机 | 客机：`reason=handover;stable_s=..;dist=..` / `revoked` / `timeout` / `entity_changed`；主机：`reason=idle|timeout;user=...` | 按需交还 `handover`；主机 1 秒无 coord 见 `idle` | 频繁 `revoked` = 主机侧持续处于大偏差（>1.5m 超时）或网络事件 |
+| `drift_revoke` | 主机 | 漂移看门狗兜底撤销干预（detail=`reason=hard;residual=...;rtt_ms=...;hard_s=...;user=...`） | 正常对局 0 | >0 = 残差持续 >1.5m 超过 3 秒（真正无法收敛的漂移），需看当时 residual 与网络 |
 | `residual` | 主机 | 主机原版模拟与客机上报位置的偏差采样（2Hz；事件包带 `event=1`） | 仅干预期出现；稳态应较小且不持续上升 | 持续上升逼近漂移阈值 = 客机权威位置与主机模拟分叉 |
 | `event_pose` | 主机 | 处理 ChefEvent 前临时借用客机事件瞬间姿态（detail=`action=...;matched=event|last;applied=1|0;lag_ms=...`） | 每次客机 Place/Throw 出现 1 行，`matched=event` 为主 | `matched=last` 居多 = 事件姿态包晚到/丢失；`applied=0` 居多 = 超距或对齐失败 |
 | `align_failed` | 主机 | 测量偏差/借用姿态时实体不存在（detail=entity missing） | 0（偶发 1 次可记） | 频繁 = 实体 ID 对不上 |
@@ -97,7 +97,7 @@
 
 ## 3. 判定
 
-**v0.1.3 三项硬验收（全部满足）**
+**v0.1.4 三项硬验收（全部满足）**
 1. **客机在干预期内不回弹**：常开模式（T3c）全程 0 回弹；按需模式（T3a）从 `intervene_start` 到 `intervene_end` 之间 0 回弹。
 2. **各视角曲线平滑无台阶**：T3c 常开模式全程、T3a 干预期内，客机自身视角与主机看客机视角的移动曲线均与原版一致（无硬对齐造成的阶梯/闪现）。
 3. **落点准、长局不漂移**：T3b 投掷/放置落点与方向正确；T3a/T3c 长局 `residual` 不持续上升、正常网络下无 `drift_revoke`（或 T7 验证撤销链路可用）。

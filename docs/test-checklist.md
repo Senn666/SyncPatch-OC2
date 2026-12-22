@@ -1,15 +1,15 @@
-# v0.1.3 测试清单（勾选式）
+# v0.1.4 测试清单（勾选式）
 
-> 对应 `docs/changelog-v0.1.3.md` 验收建议与 `docs/test-card.md` 详细期望。
+> 对应 `docs/changelog-v0.1.4.md`、`docs/changelog-v0.1.3.md` 与 `docs/test-card.md` 详细期望。
 > 前置：两台 Windows PC 均装 BepInEx 5 x86，产物放到 `Overcooked! 2\BepInEx\plugins\SyncPatchOC2\SyncPatchOC2.dll`，
-> **主机与所有客机都是 v0.1.3（协议 v4）**；开始前清掉旧 `BepInEx\diagnostics.csv` 并归档。
+> **主机与所有客机都是 v0.1.4（协议 v4）**；开始前清掉旧 `BepInEx\diagnostics.csv` 并归档。
 > 原始 CSV / 日志存 `local/measurements/<日期>/`，不上传仓库。
 
 ## 一、逐项清单
 
 - [ ] **1. 单人启动冒烟**
   - 操作：改 `基础 → 启用补丁=true`；单人启动到主菜单，查看左下角与 `BepInEx\LogOutput.log`。
-  - 通过：徽标为**红字 `监测中`**（通道未就绪 = 降级）；日志含 `[SyncPatchOC2] v0.1.3 已加载` 与「补丁开关已开启」；无异常日志。
+  - 通过：徽标为**红字 `监测中`**（通道未就绪 = 降级）；日志含 `[SyncPatchOC2] v0.1.4 已加载` 与「补丁开关已开启」；无异常日志。
   - 记录：`____________`
 
 - [ ] **2. 双人进关握手**
@@ -41,8 +41,8 @@
   - 记录：`____________`
 
 - [ ] **6. 漂移看门狗撤销与恢复（可选）**
-  - 操作：常开模式下临时把 `按需介入 → 漂移硬上限（米）` 调到 0.2、`漂移持续时间（秒）` 调到 0.2（或叠加延迟/丢包制造偏差），观察 CSV 与徽标；验证完改回 1.5 / 0.5。
-  - 通过：主机记 `drift_revoke`（detail 含 `reason=hard|static;residual=...;rtt_ms=...;...`）并下发 `Ack(Ready=false)`；
+  - 操作：常开模式下临时把 `按需介入 → 漂移硬上限（米）` 调到 0.2、`漂移超限时长（秒）` 调到 0.2（或叠加延迟/丢包制造偏差），观察 CSV 与徽标；验证完改回 1.5 / 3。
+  - 通过：主机记 `drift_revoke`（detail 含 `reason=hard;residual=...;rtt_ms=...;hard_s=...;user=...`）并下发 `Ack(Ready=false)`；
     客机 `intervene_end reason=revoked`，徽标回青蓝 `监测中`，恢复原版纠正；冷却（5s）后常开模式自动重新转绿 `干预中`；
     2 秒撤销窗口内主机无硬对齐、无异常日志。
   - 记录：`____________`

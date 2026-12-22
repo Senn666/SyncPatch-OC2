@@ -53,8 +53,6 @@ namespace SyncPatchOC2.Net
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
         private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _revokedUntil =
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
-        private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _stationarySince =
-            new Dictionary<IOnlineMultiplayerSessionUserId, float>();
         private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _hardResidualSince =
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
 
@@ -89,8 +87,6 @@ namespace SyncPatchOC2.Net
         private const float EventPoseMinIntervalSeconds = 0.05f;
         private const float HostInterveneIdleExitSeconds = 1f;   // 主机 1s 收不到 coord 自动退出干预期
         private const float HostRevokeBlockSeconds = 2f;         // 撤销后忽略在途 coord / 下发 Ready=false 的时长
-        private const float WatchdogStaticSpeedThreshold = 0.05f;
-        private const float WatchdogRttGraceSeconds = 0.2f;
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool IsClientIntervening { get { return _intervening; } }
@@ -241,7 +237,6 @@ namespace SyncPatchOC2.Net
             _interveningUsers.Remove(user);
             _lastInterveneCoord.Remove(user);
             _revokedUntil.Remove(user);
-            _stationarySince.Remove(user);
             _hardResidualSince.Remove(user);
             _reportedRttByUser.Remove(user);
             uint entity;
@@ -298,7 +293,6 @@ namespace SyncPatchOC2.Net
                 uint entity = EntityOfUser(user);
                 _interveningUsers.Remove(user);
                 _lastInterveneCoord.Remove(user);
-                _stationarySince.Remove(user);
                 _hardResidualSince.Remove(user);
                 if (entity != 0)
                 {
@@ -808,7 +802,6 @@ namespace SyncPatchOC2.Net
             if (!_interveningUsers.Contains(fromUser))
             {
                 _interveningUsers.Add(fromUser);
-                _stationarySince.Remove(fromUser);
                 _hardResidualSince.Remove(fromUser);
                 _log.Info("[host] 开始干预（收到客机上报表态） user=" + SafeName(fromUser) +
                           " entity=" + msg.EntityId);
@@ -840,9 +833,9 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 主机漂移看门狗（v0.1.3）：
-        /// 1) 客机上报速度 ≈ 0 持续 ≥ RTT+0.2s，主机模拟位置与客机上报位置仍相差 > 静止漂移阈值；
-        /// 2) 残差 > 漂移硬上限 持续 ≥ 漂移持续时间。
+        /// 主机漂移看门狗（v0.1.4，方案 C 极宽兜底）：
+        /// 仅当残差 > 漂移硬上限 持续 ≥ 超限时长（默认 1.5m / 3s）才判定为无法自行收敛的漂移；
+        /// 正常停步滞后（0.3–1.1m）不再误触发，取消原“静止 + 0.35m”判据。
         /// 触发后撤销干预：清状态、忽略在途 coord 2s、立即下发 Ack(Ready=false) 让客机恢复原版纠正。
         /// </summary>
         private void EvaluateHostWatchdog(IOnlineMultiplayerSessionUserId user, Server server,
@@ -850,7 +843,6 @@ namespace SyncPatchOC2.Net
         {
             float hardLimit = Mathf.Max(0.1f, _config.DriftHardMeters.Value);
             float hardSeconds = Mathf.Max(0.1f, _config.DriftHardSeconds.Value);
-            string reason = null;
 
             if (residual > hardLimit)
             {
@@ -860,52 +852,20 @@ namespace SyncPatchOC2.Net
                     since = now;
                     _hardResidualSince[user] = since;
                 }
-                if (now - since >= hardSeconds)
+                if (now - since < hardSeconds)
                 {
-                    reason = "hard";
+                    return;
                 }
             }
             else
             {
                 _hardResidualSince.Remove(user);
-            }
-
-            if (reason == null)
-            {
-                if (msg.Velocity.magnitude <= WatchdogStaticSpeedThreshold)
-                {
-                    float since;
-                    if (!_stationarySince.TryGetValue(user, out since))
-                    {
-                        since = now;
-                        _stationarySince[user] = since;
-                    }
-                    float rtt = ReportedRttOfUser(user);
-                    float need = Mathf.Max(WatchdogRttGraceSeconds, rtt + WatchdogRttGraceSeconds);
-                    if (now - since >= need && residual > _config.DriftStaticMeters.Value)
-                    {
-                        reason = "static";
-                    }
-                }
-                else
-                {
-                    _stationarySince.Remove(user);
-                }
-            }
-
-            if (reason == null)
-            {
                 return;
             }
 
             float rttValue = ReportedRttOfUser(user);
-            float staticDuration = 0f;
             float hardDuration = 0f;
             float t;
-            if (_stationarySince.TryGetValue(user, out t))
-            {
-                staticDuration = Mathf.Max(0f, now - t);
-            }
             if (_hardResidualSince.TryGetValue(user, out t))
             {
                 hardDuration = Mathf.Max(0f, now - t);
@@ -915,7 +875,6 @@ namespace SyncPatchOC2.Net
             _revokedUntil[user] = now + HostRevokeBlockSeconds;
             _interveningUsers.Remove(user);
             _lastInterveneCoord.Remove(user);
-            _stationarySince.Remove(user);
             _hardResidualSince.Remove(user);
             _entityByUser.Remove(user);
             _lastSeqByUser.Remove(user);
@@ -924,14 +883,11 @@ namespace SyncPatchOC2.Net
                 _remotePoses.Remove(entity);
             }
 
-            string detail = "reason=" + reason +
-                            ";residual=" + residual.ToString("F3", CultureInfo.InvariantCulture) +
+            string detail = "reason=hard;residual=" + residual.ToString("F3", CultureInfo.InvariantCulture) +
                             ";rtt_ms=" + (rttValue * 1000f).ToString("F0", CultureInfo.InvariantCulture) +
-                            (reason == "hard"
-                                ? ";hard_s=" + hardDuration.ToString("F2", CultureInfo.InvariantCulture)
-                                : ";static_s=" + staticDuration.ToString("F2", CultureInfo.InvariantCulture)) +
+                            ";hard_s=" + hardDuration.ToString("F2", CultureInfo.InvariantCulture) +
                             ";user=" + SafeName(user);
-            _log.Warn("[host] 漂移看门狗触发（" + reason + "），撤销干预 entity=" + msg.EntityId +
+            _log.Warn("[host] 漂移看门狗触发（hard），撤销干预 entity=" + msg.EntityId +
                       " residual=" + residual.ToString("F3", CultureInfo.InvariantCulture) +
                       " rtt_ms=" + (rttValue * 1000f).ToString("F0", CultureInfo.InvariantCulture) +
                       " user=" + SafeName(user));
@@ -995,7 +951,6 @@ namespace SyncPatchOC2.Net
             _interveningUsers.Clear();
             _lastInterveneCoord.Clear();
             _revokedUntil.Clear();
-            _stationarySince.Clear();
             _hardResidualSince.Clear();
             _remotePoses.Clear();
             _serverAcked = false;

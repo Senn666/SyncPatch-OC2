@@ -29,7 +29,7 @@
 | `ack` | 客机 | 收到主机 ack，握手完成 |
 | `intervene_start` | 客机 / 主机 | 客机：开始干预（detail=`reason=trigger|always_on;...`）；主机：首次收到该客机干预期 coord（detail=`user=...`） |
 | `intervene_end` | 客机 / 主机 | 客机：结束干预（detail=`reason=handover|revoked|timeout|entity_changed;...`）；主机：收不到 coord 超过 1 秒或心跳超时（detail=`reason=idle|timeout;user=...`） |
-| `drift_revoke` | 主机 | 主机漂移看门狗撤销干预并下发 Ack(Ready=false)，detail=`reason=static|hard;residual=...;rtt_ms=...;static_s/hard_s=...;user=...` |
+| `drift_revoke` | 主机 | 主机漂移看门狗撤销干预并下发 Ack(Ready=false)，detail=`reason=hard;residual=...;rtt_ms=...;hard_s=...;user=...` |
 | `residual` | 主机 | 主机原版模拟位置与客机上报位置的只读偏差采样（2Hz；事件包带 `event=1`） |
 | `event_pose` | 主机 | 处理 ChefEvent 前临时借用上报姿态的判定结果，detail=`action=...;matched=event|last;applied=1|0;lag_ms=...` |
 | `align_failed` | 主机 | 测量偏差/借用姿态时实体不存在（detail=`entity missing`） |
@@ -52,9 +52,7 @@
 - 干预期：客机跳过原版纠正、按 `坐标上报频率（Hz）` 上报位置+朝向；主机**不再 `MovePosition` 硬对齐**，继续用原版输入逐帧模拟作为显示路径，只缓存最近姿态并测量偏差。
 - 事件瞬间姿态：客机在 `Place` / `Throw` 消息发出瞬间补发一条 `IsEvent` 姿态包；主机在原版 `OnChefEvent` 前**临时借用**该姿态，方法返回后立刻还原主机原值（`event_pose` 记录 `matched=event|last;applied=1|0;lag_ms=...`）。
 - 按需交还：干预期内纠偏量连续 `交还稳定时长（秒）` 不超过 `交还纠偏阈值（米）`，且已满足 `最短介入（秒）`，客机停止上报并恢复原版纠正（`intervene_end reason=handover`），之后 `触发冷却（秒）` 内不重新触发；主机 1 秒收不到 coord 自动退出干预状态（`intervene_end reason=idle`）。
-- 主机漂移看门狗：满足任一条件撤销干预，立即下发 `Ack(Ready=false)`（2 秒内心跳应答也保持 `Ready=false`、期间忽略在途 coord）：
-  - 客机上报速度接近 0 持续 ≥ RTT + 0.2 秒，主机模拟位置与客机上报位置仍相差 > `静止漂移阈值（米）`（默认 0.35）；
-  - 偏差 > `漂移硬上限（米）`（默认 1.5）持续 ≥ `漂移持续时间（秒）`（默认 0.5）。
+- 主机漂移看门狗（v0.1.4 仅保留极宽兜底）：当偏差 > `漂移硬上限（米）`（默认 1.5）持续 ≥ `漂移超限时长（秒）`（默认 3）时撤销干预，立即下发 `Ack(Ready=false)`（2 秒内心跳应答也保持 `Ready=false`、期间忽略在途 coord）。v0.1.3 的“静止 + 残差 >0.35m 持续 RTT+0.2s”判据已删除（实测停步天然滞后 0.3–1.1m，该判据造成频繁误撤销）。
   客机收到 `Ready=false` 立即结束干预（`intervene_end reason=revoked`）并进入冷却。
 - 协议 `ProtocolVersion=4`（报文布局与 v3 相同但语义变更）：v0.1.2 及更早的包会被直接丢弃并限流记一次 `version_dropped`，必须全员同版本。
 
