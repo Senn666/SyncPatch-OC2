@@ -46,6 +46,8 @@ namespace SyncPatchOC2.Net
             public Quaternion ContainerRotation;
             public Vector3 ContainerVelocity;
             public Vector3 ContainerAngularVelocity;
+            public bool HasEventVelocity;
+            public Vector3 EventVelocity;
         }
 
         /// <summary>事件姿态借用快照：Prefix 保存原值并临时写入，Postfix 按原值还原（已脱离携带的物品不还原）。</summary>
@@ -186,6 +188,8 @@ namespace SyncPatchOC2.Net
         /// 避免投掷/放置仍从主机滞后位置出手。
         /// v0.1.6：若客机经 OpcodeEventItem 上报了事件瞬间物品实体世界位姿（hasEventItem），
         /// 对应物品直接采用该精确位置/水平朝向；未匹配时回退到相对角色的刚体变换。
+        /// v0.1.7：同时记录事件物品速度（eventItemVelocity），松手后若主机侧容器几乎无速度，
+        /// 在 EndEventPoseBorrow 中继承该速度，复现客机“走动中放下被甩出”。
         /// 距离超过 MaxEventPoseDistanceMeters 时不借用（返回 false，保留原版输入）。
         /// 成功后由 EndEventPoseBorrow 在 OnChefEvent 返回时还原角色；仍被携带的物品一并还原，
         /// 已被投出/放下的物品留在事件位姿。
@@ -194,6 +198,7 @@ namespace SyncPatchOC2.Net
                                                    Vector3 targetForward, PluginConfig config,
                                                    bool hasEventItem, uint eventItemEntityId,
                                                    Vector3 eventItemPosition, Vector3 eventItemForward,
+                                                   Vector3 eventItemVelocity,
                                                    out PoseBorrow borrow, out bool usedExactItem)
         {
             borrow = default(PoseBorrow);
@@ -287,6 +292,11 @@ namespace SyncPatchOC2.Net
                                 ? Quaternion.LookRotation(itemForward.normalized, Vector3.up)
                                 : deltaRotation * item.ItemRotation;
                             usedExactItem = true;
+                            if (eventItemVelocity.sqrMagnitude > 0.0001f)
+                            {
+                                item.HasEventVelocity = true;
+                                item.EventVelocity = eventItemVelocity;
+                            }
                         }
                         else
                         {
@@ -365,6 +375,7 @@ namespace SyncPatchOC2.Net
                         if (!IsStillHeldBy(borrow.Carrier, item))
                         {
                             // 已投出/放下（或事件已将其转移）→ 保留在事件位姿，不拉回主机旧位置
+                            ApplyReleasedItemVelocity(item);
                             continue;
                         }
                         if (item.ItemTransform != null)
@@ -408,6 +419,56 @@ namespace SyncPatchOC2.Net
                 borrow.Items = null;
                 borrow.Carrier = null;
             }
+        }
+
+        /// <summary>v0.1.7 诊断：主机侧该实体当前是否携带任意物品（用于判断事件是否被原版接受）。</summary>
+        public static bool IsCarryingAnyItem(uint entityId)
+        {
+            try
+            {
+                EntitySerialisationEntry entry = EntitySerialisationRegistry.GetEntry(entityId);
+                if (entry == null || entry.m_GameObject == null)
+                {
+                    return false;
+                }
+                ServerPlayerAttachmentCarrier carrier = FindCarrier(entry.m_GameObject);
+                if (carrier == null)
+                {
+                    return false;
+                }
+                int count = (int)PlayerAttachTarget.COUNT;
+                for (int t = 0; t < count; t++)
+                {
+                    if (carrier.InspectCarriedItem((PlayerAttachTarget)t) != null)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// v0.1.7：物品已被事件松手/放下（不再被角色携带）时，若主机侧容器当前几乎无速度
+        /// （原版松手后容器保持 0 速；主机跟随只改位姿不改 velocity），继承客机上报的事件速度，
+        /// 让主机物理模拟把物品“甩出去”并同步给客机。已有较大速度（投掷）或已吸附（kinematic）时不覆盖。
+        /// </summary>
+        private static void ApplyReleasedItemVelocity(ItemBorrow item)
+        {
+            if (!item.HasEventVelocity || !item.HasContainer || item.Container == null)
+            {
+                return;
+            }
+            Rigidbody container = item.Container;
+            if (container.isKinematic || container.velocity.sqrMagnitude >= 0.25f)
+            {
+                return;
+            }
+            container.velocity = item.EventVelocity;
         }
 
         private static ServerPlayerAttachmentCarrier FindCarrier(GameObject go)

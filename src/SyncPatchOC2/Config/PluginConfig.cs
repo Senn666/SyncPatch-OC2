@@ -1,21 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using BepInEx.Configuration;
 
 namespace SyncPatchOC2.Config
 {
     /// <summary>
-    /// 全部配置项（中文分组）。旧版英文段/键在构造时自动迁移到新键并移除；
+    /// 全部配置项（中文分组）。旧版英文段/键在构造时按磁盘原文迁移取值到新键
+    /// （BepInEx 把未绑定键保存为 orphan，file.Keys/TryGetEntry/Remove 都看不到它们，故直接读文件文本）；
     /// v0.1.3 分组：基础 / 诊断 / 连接 / 同步与保护 / 按需介入 / 兜底平滑 / 状态徽标。
     /// </summary>
     internal sealed class PluginConfig
     {
-        private static readonly string[] LegacySections =
-        {
-            "General", "Diagnostics", "Handshake", "Coord",
-            "Handover", "Safety", "Probe", "FallbackSmooth", "StatusHud"
-        };
-
         // 总开关：默认关闭
         public readonly ConfigEntry<bool> PatchEnabled;
 
@@ -53,9 +50,6 @@ namespace SyncPatchOC2.Config
         public readonly ConfigEntry<float> HostFollowMaxTurnDegPerSec;
         public readonly ConfigEntry<float> ForcedMoveJumpMeters;
         public readonly ConfigEntry<float> ForcedMoveHoldSeconds;
-        public readonly ConfigEntry<bool> HostWalkCatchUpEnabled;
-        public readonly ConfigEntry<float> HostWalkCatchUpMaxDistanceMeters;
-        public readonly ConfigEntry<float> HostWalkCatchUpStopMeters;
         public readonly ConfigEntry<float> TriggerWindowSeconds;
         public readonly ConfigEntry<int> TriggerMinCorrections;
         public readonly ConfigEntry<float> TriggerMinCorrectionMeters;
@@ -76,9 +70,10 @@ namespace SyncPatchOC2.Config
 
         public PluginConfig(ConfigFile file)
         {
-            // 确保磁盘上已有配置已读入，否则 file.Keys 为空会导致旧键迁移/清理整体失效。
+            // 确保磁盘上已有配置已读入；旧版/已废弃键在 BepInEx 中属于 orphan（file.Keys 不含），
+            // 因此直接解析配置文件原文用于取值迁移。
             file.Reload();
-            List<ConfigDefinition> existingBefore = new List<ConfigDefinition>(file.Keys);
+            Dictionary<string, string> raw = ReadRawEntries(file);
 
             PatchEnabled = file.Bind("基础", "启用补丁", false,
                 "总开关。关闭时保持原版行为、只显示左下角状态；在配置管理器（F1）中切换即时生效，直接改配置文件需重启游戏。");
@@ -129,12 +124,6 @@ namespace SyncPatchOC2.Config
                 "v0.1.6 主客机检测位置瞬移的阈值（1–10 米）：相邻上报/单帧位移超过该值即判为强制位移（死亡/大炮/传送门等），按强制位移回退处理。");
             ForcedMoveHoldSeconds = file.Bind("按需介入", "强制位移回退保持（秒）", 2f,
                 "v0.1.6 判定强制位移后主机撤销/客机抑制干预的时长（0.5–10 秒）；期间完全交还原版纠正，结束后重新按需触发。");
-            HostWalkCatchUpEnabled = file.Bind("按需介入", "主机副本追走（实验）", true,
-                "v0.1.6 客机空闲且主机副本落后超过停止距离时，用地面网格规划路径并向主机发送合成移动轴，让原版模拟把主机副本沿可行走地面走过来（仅干预期、仅客机侧生效；无网格或异常时自动跳过）。");
-            HostWalkCatchUpMaxDistanceMeters = file.Bind("按需介入", "追走最大距离（米）", 8f,
-                "v0.1.6 主机副本落后超过该水平距离（2–20 米）时不再追走，交给平滑跟随与看门狗处理。");
-            HostWalkCatchUpStopMeters = file.Bind("按需介入", "追走停止距离（米）", 0.45f,
-                "v0.1.6 主机副本追到该水平距离以内（0.15–2 米）即停止追走并发送零轴输入。");
             TriggerWindowSeconds = file.Bind("按需介入", "触发窗口（秒）", 2f,
                 "按需模式统计纠偏次数的滑动时间窗口。");
             TriggerMinCorrections = file.Bind("按需介入", "触发次数", 3,
@@ -167,65 +156,94 @@ namespace SyncPatchOC2.Config
             HudChangeVisibleSeconds = file.Bind("状态徽标", "状态变化显示秒数", 3f,
                 "未勾选「始终显示」时，状态变化后保持可见的秒数。");
 
-            MigrateLegacy(file, existingBefore);
+            MigrateLegacy(file, raw);
         }
 
-        /// <summary>把旧英文配置值搬到对应中文键（仅当新键尚不存在），随后移除旧段。</summary>
-        private void MigrateLegacy(ConfigFile file, List<ConfigDefinition> existingBefore)
+        private const char RawKeySeparator = '\u0001';
+
+        /// <summary>读取配置文件原文的 分段+键 -> 原始值 映射（用于 orphan / 已废弃键的取值迁移）。</summary>
+        private static Dictionary<string, string> ReadRawEntries(ConfigFile file)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                string path = file == null ? null : file.ConfigFilePath;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    return map;
+                }
+                string section = string.Empty;
+                string[] lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+                    {
+                        continue;
+                    }
+                    if (line[0] == '[' && line[line.Length - 1] == ']')
+                    {
+                        section = line.Substring(1, line.Length - 2).Trim();
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        continue;
+                    }
+                    string key = line.Substring(0, eq).Trim();
+                    string val = line.Substring(eq + 1).Trim();
+                    map[section + RawKeySeparator + key] = val;
+                }
+            }
+            catch
+            {
+            }
+            return map;
+        }
+
+        /// <summary>把旧英文配置值搬到对应中文键（仅当旧键存在于文件原文且新键不在原文中）。</summary>
+        private void MigrateLegacy(ConfigFile file, Dictionary<string, string> raw)
         {
             bool changed = false;
 
-            changed |= MigrateIfNew(file, existingBefore, "General", "PatchEnabled", PatchEnabled);
-            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "Enabled", DiagnosticsEnabled);
-            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "VerboseLog", VerboseLog);
-            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "CsvEnabled", CsvEnabled);
-            changed |= MigrateIfNew(file, existingBefore, "Diagnostics", "CsvMaxRows", CsvMaxRows);
-            changed |= MigrateIfNew(file, existingBefore, "Probe", "Enabled", ProbeEnabled);
-            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "Enabled", FallbackSmoothEnabled);
-            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "MaxOffsetMeters", FallbackMaxOffsetMeters);
-            changed |= MigrateIfNew(file, existingBefore, "FallbackSmooth", "HalfLifeMs", FallbackHalfLifeMs);
-            changed |= MigrateIfNew(file, existingBefore, "Handshake", "IntervalSeconds", HandshakeIntervalSeconds);
-            changed |= MigrateIfNew(file, existingBefore, "Handshake", "TimeoutSeconds", HandshakeTimeoutSeconds);
-            changed |= MigrateIfNew(file, existingBefore, "Handshake", "EntityRescanSeconds", EntityRescanSeconds);
-            changed |= MigrateIfNew(file, existingBefore, "Coord", "SendHz", CoordSendHz);
+            changed |= MigrateIfNew(raw, "General", "PatchEnabled", PatchEnabled);
+            changed |= MigrateIfNew(raw, "Diagnostics", "Enabled", DiagnosticsEnabled);
+            changed |= MigrateIfNew(raw, "Diagnostics", "VerboseLog", VerboseLog);
+            changed |= MigrateIfNew(raw, "Diagnostics", "CsvEnabled", CsvEnabled);
+            changed |= MigrateIfNew(raw, "Diagnostics", "CsvMaxRows", CsvMaxRows);
+            changed |= MigrateIfNew(raw, "Probe", "Enabled", ProbeEnabled);
+            changed |= MigrateIfNew(raw, "FallbackSmooth", "Enabled", FallbackSmoothEnabled);
+            changed |= MigrateIfNew(raw, "FallbackSmooth", "MaxOffsetMeters", FallbackMaxOffsetMeters);
+            changed |= MigrateIfNew(raw, "FallbackSmooth", "HalfLifeMs", FallbackHalfLifeMs);
+            changed |= MigrateIfNew(raw, "Handshake", "IntervalSeconds", HandshakeIntervalSeconds);
+            changed |= MigrateIfNew(raw, "Handshake", "TimeoutSeconds", HandshakeTimeoutSeconds);
+            changed |= MigrateIfNew(raw, "Handshake", "EntityRescanSeconds", EntityRescanSeconds);
+            changed |= MigrateIfNew(raw, "Coord", "SendHz", CoordSendHz);
             // v0.1.3：旧 Safety.MaxSnapDistanceMeters 语义改为事件姿态借用距离
-            changed |= MigrateIfNew(file, existingBefore, "Safety", "MaxSnapDistanceMeters", MaxEventPoseDistanceMeters);
-            changed |= MigrateIfNew(file, existingBefore, "Safety", "CircuitMaxFailures", CircuitMaxFailures);
-            changed |= MigrateIfNew(file, existingBefore, "Safety", "CircuitWindowSeconds", CircuitWindowSeconds);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "FontSize", HudFontSize);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "BackgroundAlpha", HudBackgroundAlpha);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "OffsetX", HudOffsetX);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "OffsetY", HudOffsetY);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "AlwaysShow", HudAlwaysShow);
-            changed |= MigrateIfNew(file, existingBefore, "StatusHud", "ChangeVisibleSeconds", HudChangeVisibleSeconds);
+            changed |= MigrateIfNew(raw, "Safety", "MaxSnapDistanceMeters", MaxEventPoseDistanceMeters);
+            changed |= MigrateIfNew(raw, "Safety", "CircuitMaxFailures", CircuitMaxFailures);
+            changed |= MigrateIfNew(raw, "Safety", "CircuitWindowSeconds", CircuitWindowSeconds);
+            changed |= MigrateIfNew(raw, "StatusHud", "FontSize", HudFontSize);
+            changed |= MigrateIfNew(raw, "StatusHud", "BackgroundAlpha", HudBackgroundAlpha);
+            changed |= MigrateIfNew(raw, "StatusHud", "OffsetX", HudOffsetX);
+            changed |= MigrateIfNew(raw, "StatusHud", "OffsetY", HudOffsetY);
+            changed |= MigrateIfNew(raw, "StatusHud", "AlwaysShow", HudAlwaysShow);
+            changed |= MigrateIfNew(raw, "StatusHud", "ChangeVisibleSeconds", HudChangeVisibleSeconds);
             // 已废弃不再迁移：Handover.SoftEnabled / ConvergeThresholdMeters / ConvergeTimeoutSeconds,
             // Safety.MaxCorrectionSpeed（随旧段删除）。
 
-            // 清理 v0.1.3 前未发布的中文配置页遗留项（旧中文键不再绑定）
-            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "启用软切换");
-            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "收敛阈值（米）");
-            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "收敛超时（秒）");
-            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大修正速度（米/秒）");
-            changed |= RemoveIfPresent(file, existingBefore, "同步与保护", "最大对齐距离（米）");
-
-            // v0.1.4：看门狗仅保留极宽硬上限兜底，移除静止漂移判据
-            changed |= RemoveIfPresent(file, existingBefore, "按需介入", "静止漂移阈值（米）");
-            changed |= RemoveIfPresent(file, existingBefore, "按需介入", "漂移持续时间（秒）");
-
-            // v0.1.5：事件姿态借用距离上限默认值 2.5m → 6m（仅迁移仍为旧默认值的配置）
-            if (existingBefore.Contains(MaxEventPoseDistanceMeters.Definition) &&
-                Math.Abs(MaxEventPoseDistanceMeters.Value - 2.5f) < 0.001f)
+            // v0.1.5：事件姿态借用距离上限默认值 2.5m → 6m（仅迁移文件中仍为旧默认值 2.5 的配置）。
+            // 注意：BepInEx 会把未绑定/旧键保存为 orphan，file.Keys 与 file.Remove 均看不到它们，
+            // 因此迁移只看磁盘原文；旧键残留为无副作用的 orphan 行，不再尝试删除。
+            string poseRaw;
+            float poseVal;
+            if (raw.TryGetValue("同步与保护" + RawKeySeparator + "事件姿态最大借用距离（米）", out poseRaw) &&
+                float.TryParse(poseRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out poseVal) &&
+                Math.Abs(poseVal - 2.5f) < 0.001f)
             {
                 MaxEventPoseDistanceMeters.Value = 6f;
                 changed = true;
-            }
-
-            for (int i = 0; i < existingBefore.Count; i++)
-            {
-                if (IsLegacySection(existingBefore[i].Section))
-                {
-                    changed |= file.Remove(existingBefore[i]);
-                }
             }
 
             if (changed)
@@ -234,43 +252,64 @@ namespace SyncPatchOC2.Config
             }
         }
 
-        private static bool MigrateIfNew<T>(ConfigFile file, List<ConfigDefinition> existingBefore,
-            string oldSection, string oldKey, ConfigEntry<T> entry)
+        private static bool MigrateIfNew<T>(Dictionary<string, string> raw, string oldSection, string oldKey,
+            ConfigEntry<T> entry)
         {
-            if (existingBefore.Contains(entry.Definition))
+            string rawValue;
+            if (!raw.TryGetValue(oldSection + RawKeySeparator + oldKey, out rawValue))
             {
                 return false;
             }
-            ConfigEntry<T> oldEntry;
-            if (!file.TryGetEntry<T>(oldSection, oldKey, out oldEntry))
+            if (raw.ContainsKey(entry.Definition.Section + RawKeySeparator + entry.Definition.Key))
             {
                 return false;
             }
-            entry.Value = oldEntry.Value;
+            T parsed;
+            if (!TryParseRawValue(rawValue, out parsed))
+            {
+                return false;
+            }
+            entry.Value = parsed;
             return true;
         }
 
-        private static bool RemoveIfPresent(ConfigFile file, List<ConfigDefinition> existingBefore,
-            string section, string key)
+        private static bool TryParseRawValue<T>(string rawValue, out T value)
         {
-            ConfigDefinition def = new ConfigDefinition(section, key);
-            if (!existingBefore.Contains(def))
+            value = default(T);
+            object boxed;
+            if (typeof(T) == typeof(bool))
+            {
+                bool b;
+                if (!bool.TryParse(rawValue, out b))
+                {
+                    return false;
+                }
+                boxed = b;
+            }
+            else if (typeof(T) == typeof(int))
+            {
+                int i;
+                if (!int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out i))
+                {
+                    return false;
+                }
+                boxed = i;
+            }
+            else if (typeof(T) == typeof(float))
+            {
+                float f;
+                if (!float.TryParse(rawValue, NumberStyles.Float, CultureInfo.InvariantCulture, out f))
+                {
+                    return false;
+                }
+                boxed = f;
+            }
+            else
             {
                 return false;
             }
-            return file.Remove(def);
-        }
-
-        private static bool IsLegacySection(string section)
-        {
-            for (int i = 0; i < LegacySections.Length; i++)
-            {
-                if (LegacySections[i] == section)
-                {
-                    return true;
-                }
-            }
-            return false;
+            value = (T)boxed;
+            return true;
         }
     }
 }

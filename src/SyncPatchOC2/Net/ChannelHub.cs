@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Team17.Online;
@@ -22,8 +22,10 @@ namespace SyncPatchOC2.Net
     ///   以有界平滑跟随（半衰期/限速，MovePosition/MoveRotation，不改 velocity；目标 0.5s 过期交还原版）
     /// - v0.1.6：主机跟随期间临时插值 + 转向角速度上限；事件坐标独立缓存避免被普通包覆盖；
     ///   投掷/放置另发事件物品实体位姿（OpcodeEventItem）；主客机检测强制位移（重生/大跳变/失活）
-    ///   后撤销干预并暂交还原版（Ack.Ready=false + 抑制窗口）；客机空闲且主机副本落后时
-    ///   用地面网格寻路并向主机发送合成移动轴让原版模拟走过去（实验，可配置关闭）
+    ///   后撤销干预并暂交还原版（Ack.Ready=false + 抑制窗口）
+    /// - v0.1.7：撤回合成移动轴追走（避免污染原版 Input 通道的主机侧按钮/朝向/轴状态）；
+    ///   事件姿态一次性消费且仅在该客机干预期借用（不再用陈旧姿态处理事件）；
+    ///   免费放下（Take）也补发事件姿态与物品位姿，供主机侧继承客机水平速度
     /// - 事件姿态借用：临时搬运角色并同步携带物品本体与物理容器，返回时按仍携带与否还原或保留
     /// - 客机自主交还：原版纠偏量连续稳定低于阈值 → 停发 coord、恢复原版纠正
     /// - 主机看门狗：跟随后的残差持续超硬上限 → 撤销干预（Ack.Ready=false 通知客机恢复原版）
@@ -80,6 +82,7 @@ namespace SyncPatchOC2.Net
         {
             public uint ItemEntityId;
             public Vector3 Position;
+            public Vector3 Velocity;
             public Vector3 Forward;
             public float ReceivedAt;
         }
@@ -103,7 +106,6 @@ namespace SyncPatchOC2.Net
         private uint _localEntityId;
         private float _lastHelloTime;
         private float _lastCoordTime = -999f;
-        private float _lastEventCoordTime;
         private float _lastAckTime;
         private float _intervenedAt;
         private float _cooldownUntil;
@@ -114,21 +116,11 @@ namespace SyncPatchOC2.Net
         private readonly Queue<float> _triggerTimes = new Queue<float>();
         private int _lastDroppedVersion = int.MinValue;
 
-        // 客机侧：强制位移抑制与主机副本追走（P0/P3）
+        // 客机侧：强制位移抑制（P0）
         private bool _lastLocalPosValid;
         private Vector3 _lastLocalPos;
         private float _lastLocalPosTime;
         private float _forcedMoveSuppressUntil;
-        private bool _walkSending;
-        private bool _walkHasTarget;
-        private Vector3 _walkTarget;
-        private float _walkPathTime;
-        private float _walkLastSentAt;
-        private Quaternion _walkLastRotation = Quaternion.identity;
-        private bool _walkLastUnderControl = true;
-        private int _walkStopPending;
-        private float _walkStopNextAt;
-        private bool _walkNavMissingLogged;
 
         private readonly OrderedMessageReceivedCallback _serverCallback;
         private readonly OrderedMessageReceivedCallback _clientCallback;
@@ -138,16 +130,12 @@ namespace SyncPatchOC2.Net
 
         private const float ResidualCsvIntervalSeconds = 0.5f;   // residual CSV 独立节流到 2Hz
         private const float RemotePoseMaxAgeSeconds = 2f;        // 超过该时长视为姿态失效
-        private const float EventPoseMinIntervalSeconds = 0.05f;
         private const float HostInterveneIdleExitSeconds = 1f;   // 主机 1s 收不到 coord 自动退出干预期
         private const float HostRevokeBlockSeconds = 2f;         // 撤销后忽略在途 coord / 下发 Ready=false 的时长
         private const float HostFollowStaleSeconds = 0.5f;       // 超过该时长未更新则停止跟随，交还原版模拟
-        private const float EventPosePreferSeconds = 0.45f;      // 事件姿态缓存优先期（秒）
+        private const float EventPoseFreshSeconds = 0.45f;       // 事件姿态有效期（超时视为未收到，事件按原版处理）
         private const float EventItemMaxAgeSeconds = 1f;         // 事件物品快照有效期（秒）
         private const float ForcedJumpSpeedFloor = 15f;          // 位置跳变判定附加速率下限（米/秒），防丢包后误判
-        private const float WalkRecomputeSeconds = 0.25f;        // 追走路径重算周期（秒）
-        private const float WalkSendIntervalSeconds = 1f / 15f;  // 合成移动轴发送间隔
-        private const int WalkStopSends = 3;                     // 停止追走时补发的零轴包数量
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool IsClientIntervening { get { return _intervening; } }
@@ -516,13 +504,7 @@ namespace SyncPatchOC2.Net
             if (_intervening)
             {
                 SendCoord(client, now);
-                UpdateClientCatchUpWalk(client, now);
             }
-            else
-            {
-                StopClientCatchUpWalk(client, "not_intervening", now);
-            }
-            UpdateWalkStopPackets(client, now);
         }
 
         /// <summary>
@@ -593,277 +575,6 @@ namespace SyncPatchOC2.Net
             }
         }
 
-        /// <summary>
-        /// v0.1.6 客机空闲追赶（P3，实验）：干预期内本地未按键、静止，主机副本落后
-        /// [停止距离, 最大距离] 时，在地面网格上规划路径，把朝向下一路径点的合成移动轴
-        /// 写入 Input 通道（只影响主机侧原版模拟，不改本机移动），让主机画面看到角色自己走过去。
-        /// 无网格/寻路异常/条件不满足时静默跳过并发送零轴停止。
-        /// </summary>
-        private void UpdateClientCatchUpWalk(Client client, float now)
-        {
-            if (!_config.HostWalkCatchUpEnabled.Value)
-            {
-                StopClientCatchUpWalk(client, "disabled", now);
-                return;
-            }
-            if (now < _forcedMoveSuppressUntil)
-            {
-                StopClientCatchUpWalk(client, "forced_move_hold", now);
-                return;
-            }
-            GameObject chef = _bridge.GetChefObject(_localEntityId);
-            if (chef == null)
-            {
-                StopClientCatchUpWalk(client, "no_chef", now);
-                return;
-            }
-            PlayerControls controls = chef.GetComponent<PlayerControls>();
-            if (!IsLocalIdleForWalk(controls, chef))
-            {
-                StopClientCatchUpWalk(client, "not_idle", now);
-                return;
-            }
-            ClientChefSynchroniser sync = chef.GetComponent<ClientChefSynchroniser>();
-            if (sync == null)
-            {
-                StopClientCatchUpWalk(client, "no_sync", now);
-                return;
-            }
-            Vector3 localPos = chef.transform.position;
-            Vector3 hostPos = sync.GetServerGlobalPosition();
-            Vector3 gapVec = localPos - hostPos;
-            gapVec.y = 0f;
-            float gap = gapVec.magnitude;
-            float stopDist = Mathf.Clamp(_config.HostWalkCatchUpStopMeters.Value, 0.15f, 2f);
-            float maxDist = Mathf.Clamp(_config.HostWalkCatchUpMaxDistanceMeters.Value, 2f, 20f);
-            if (gap <= stopDist)
-            {
-                StopClientCatchUpWalk(client, "arrived", now);
-                return;
-            }
-            if (gap > maxDist)
-            {
-                StopClientCatchUpWalk(client, "too_far", now);
-                return;
-            }
-            if (!_walkSending && gap < stopDist + 0.2f)
-            {
-                return;
-            }
-            if (!_walkHasTarget || now - _walkPathTime >= WalkRecomputeSeconds)
-            {
-                Vector3 target;
-                if (!TryComputeWalkTarget(hostPos, localPos, out target))
-                {
-                    StopClientCatchUpWalk(client, "no_path", now);
-                    return;
-                }
-                _walkTarget = target;
-                _walkHasTarget = true;
-                _walkPathTime = now;
-            }
-            Vector3 dir = _walkTarget - hostPos;
-            dir.y = 0f;
-            if (dir.sqrMagnitude < 0.04f)
-            {
-                dir = localPos - hostPos;
-                dir.y = 0f;
-            }
-            if (dir.sqrMagnitude < 1e-4f)
-            {
-                StopClientCatchUpWalk(client, "zero_dir", now);
-                return;
-            }
-            dir.Normalize();
-            if (now - _walkLastSentAt >= WalkSendIntervalSeconds || !_walkSending)
-            {
-                if (!_walkSending)
-                {
-                    _walkStopPending = 0;
-                    _log.Debug("[client] 主机副本追走开始 gap=" + gap.ToString("F2", CultureInfo.InvariantCulture));
-                    _csv.Append("client", _localEntityId, "walk_start", gap, _coordSeq, _lastRtt,
-                        "max_m=" + maxDist.ToString("F1", CultureInfo.InvariantCulture));
-                }
-                SendSyntheticAxis(client, controls, dir);
-                _walkLastSentAt = now;
-                _walkSending = true;
-            }
-        }
-
-        private bool IsLocalIdleForWalk(PlayerControls controls, GameObject chef)
-        {
-            if (controls == null || controls.ControlScheme == null || controls.Movement == null)
-            {
-                return false;
-            }
-            if (controls.m_bRespawning || !controls.GetDirectlyUnderPlayerControl())
-            {
-                return false;
-            }
-            PlayerControls.ControlSchemeData scheme = controls.ControlScheme;
-            if (scheme.m_moveX == null || scheme.m_moveY == null)
-            {
-                return false;
-            }
-            if (Mathf.Abs(scheme.m_moveX.GetValue()) > 0.05f || Mathf.Abs(scheme.m_moveY.GetValue()) > 0.05f)
-            {
-                return false;
-            }
-            if ((scheme.m_pickupButton != null && scheme.m_pickupButton.IsDown()) ||
-                (scheme.m_worksurfaceUseButton != null && scheme.m_worksurfaceUseButton.IsDown()) ||
-                (scheme.m_dashButton != null && scheme.m_dashButton.IsDown()) ||
-                (scheme.m_curseButton != null && scheme.m_curseButton.IsDown()))
-            {
-                return false;
-            }
-            Rigidbody rb = chef.GetComponent<Rigidbody>();
-            Vector3 v = rb != null ? rb.velocity : Vector3.zero;
-            v.y = 0f;
-            return v.magnitude <= 0.2f;
-        }
-
-        /// <summary>用关卡地面导航网格找主机副本位置到客机位置的下一个路径点（失败返回 false）。</summary>
-        private bool TryComputeWalkTarget(Vector3 hostPos, Vector3 localPos, out Vector3 target)
-        {
-            target = localPos;
-            try
-            {
-                GridNavSpace nav = GameUtils.GetGridNavSpace();
-                if (nav == null)
-                {
-                    if (!_walkNavMissingLogged)
-                    {
-                        _walkNavMissingLogged = true;
-                        _log.Debug("[client] 当前关卡没有 GridNavSpace，跳过追走");
-                    }
-                    return false;
-                }
-                Point2 start = nav.GetNavPoint(hostPos);
-                Point2 end = nav.GetNavPoint(localPos);
-                List<Vector3> path = nav.FindPath(start, end);
-                if (path == null || path.Count == 0)
-                {
-                    return false;
-                }
-                Vector3 chosen = path[path.Count - 1];
-                for (int i = 0; i < path.Count; i++)
-                {
-                    Vector3 d = path[i] - hostPos;
-                    d.y = 0f;
-                    if (d.magnitude >= 0.6f)
-                    {
-                        chosen = path[i];
-                        break;
-                    }
-                }
-                Vector3 cd = chosen - hostPos;
-                cd.y = 0f;
-                if (cd.magnitude < 0.05f)
-                {
-                    Vector3 ld = localPos - hostPos;
-                    ld.y = 0f;
-                    if (ld.sqrMagnitude < 0.01f)
-                    {
-                        return false;
-                    }
-                    target = hostPos + ld.normalized * 0.6f;
-                }
-                else
-                {
-                    target = chosen;
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (!_walkNavMissingLogged)
-                {
-                    _walkNavMissingLogged = true;
-                    _log.Debug("[client] 追走寻路不可用（仅本地记录）：" + ex.GetType().Name + " " + ex.Message);
-                }
-                return false;
-            }
-        }
-
-        /// <summary>按方向发送一条合成输入轴（不动本机，只让主机原版模拟移动主机副本）。</summary>
-        private void SendSyntheticAxis(Client client, PlayerControls controls, Vector3 dir)
-        {
-            Vector3 d = dir;
-            d.y = 0f;
-            if (d.sqrMagnitude < 1e-6f)
-            {
-                return;
-            }
-            d.Normalize();
-            float sx = controls.Movement.XAxisAllignment == PlayerControls.InversionType.Normal ? 1f : -1f;
-            float sy = controls.Movement.YAxisAllignment == PlayerControls.InversionType.Normal ? 1f : -1f;
-            ControllerStateMessage msg = new ControllerStateMessage();
-            msg.m_uChefEntityID = _localEntityId;
-            msg.m_ButtonStates = 0;
-            msg.m_AxisX = d.x * sx;
-            msg.m_AxisY = -d.z * sy;
-            msg.m_Time = Time.time;
-            msg.m_underControl = controls.GetDirectlyUnderPlayerControl();
-            msg.rotation = Quaternion.LookRotation(d, Vector3.up);
-            _walkLastRotation = msg.rotation;
-            _walkLastUnderControl = msg.m_underControl;
-            client.SendMessageToServer(MessageType.Input, msg);
-        }
-
-        private void StopClientCatchUpWalk(Client client, string reason, float now)
-        {
-            _walkHasTarget = false;
-            if (!_walkSending)
-            {
-                return;
-            }
-            _walkSending = false;
-            _log.Debug("[client] 主机副本追走停止 reason=" + reason);
-            _csv.Append("client", _localEntityId, "walk_end", 0f, _coordSeq, _lastRtt, "reason=" + reason);
-            if (reason == "not_idle")
-            {
-                // 玩家开始操作：真实输入包会在状态变化时自行覆盖合成轴，
-                // 此时再补零轴包会把刚发出的真实输入冲掉，故只停发不补零。
-                _walkStopPending = 0;
-                return;
-            }
-            _walkStopPending = WalkStopSends;
-            _walkStopNextAt = now;
-            UpdateWalkStopPackets(client, now);
-        }
-
-        private void SendZeroAxisPacket(Client client)
-        {
-            if (client == null || _localEntityId == 0)
-            {
-                return;
-            }
-            ControllerStateMessage msg = new ControllerStateMessage();
-            msg.m_uChefEntityID = _localEntityId;
-            msg.m_ButtonStates = 0;
-            msg.m_AxisX = 0f;
-            msg.m_AxisY = 0f;
-            msg.m_Time = Time.time;
-            msg.m_underControl = _walkLastUnderControl;
-            msg.rotation = _walkLastRotation;
-            client.SendMessageToServer(MessageType.Input, msg);
-        }
-
-        private void UpdateWalkStopPackets(Client client, float now)
-        {
-            if (_walkStopPending <= 0 || client == null || _localEntityId == 0)
-            {
-                return;
-            }
-            if (now < _walkStopNextAt)
-            {
-                return;
-            }
-            SendZeroAxisPacket(client);
-            _walkStopPending--;
-            _walkStopNextAt = now + 0.06f;
-        }
-
         private void SendCoord(Client client, float now)
         {
             float hz = Mathf.Clamp(_config.CoordSendHz.Value, 2f, 30f);
@@ -898,8 +609,9 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 客机：投掷/放置按键瞬间强制补发一条带姿态与 IsEvent 的 coord。
-        /// 仅干预期发送（静默监测期保持完全原版，不向主机上报）；不受 Coord.SendHz 限制，仅 50ms 最小间隔。
+        /// 客机：投掷/放置/松手按键瞬间强制补发一条带姿态与 IsEvent 的 coord。
+        /// 仅干预期发送（静默监测期保持完全原版，不向主机上报）；v0.1.7 起不再节流，
+        /// 每次事件独立发送（避免连续操作的第二件物品拿到上一件物品的陈旧姿态）。
         /// </summary>
         public void SendEventPose()
         {
@@ -921,11 +633,6 @@ namespace SyncPatchOC2.Net
                 return;
             }
             float now = Time.unscaledTime;
-            if (now - _lastEventCoordTime < EventPoseMinIntervalSeconds)
-            {
-                return;
-            }
-            _lastEventCoordTime = now;
             SendCoordNow(client, now, true);
         }
 
@@ -997,6 +704,17 @@ namespace SyncPatchOC2.Net
                     itemRb = itemGo.GetComponentInChildren<Rigidbody>(true);
                 }
                 Vector3 vel = itemRb != null ? itemRb.velocity : Vector3.zero;
+                if (vel.sqrMagnitude < 0.04f)
+                {
+                    // 携带中的物品容器多为 kinematic（速度为 0），改为继承客机厨师当前速度，
+                    // 供主机侧在松手（Take）/放下瞬间复现“走动中甩出”
+                    Rigidbody chefRb = chef.GetComponent<Rigidbody>();
+                    if (chefRb != null)
+                    {
+                        vel = chefRb.velocity;
+                        vel.y = 0f;
+                    }
+                }
                 float now = Time.unscaledTime;
                 _eventItemSeq++;
                 client.SendMessageToServer(MessageType.Example,
@@ -1013,33 +731,50 @@ namespace SyncPatchOC2.Net
             }
         }
 
-        /// <summary>主机：取该实体最近一次上报姿态；preferEvent 时优先 0.45s 内的事件快照；超时视为失效。</summary>
-        public bool TryGetRemotePose(uint entityId, bool preferEvent, out RemotePose pose)
+        /// <summary>
+        /// 主机：一次性消费该实体新鲜（EventPoseFreshSeconds 内）的 IsEvent 上报姿态。
+        /// v0.1.7：不再回退普通 _remotePoses（陈旧姿态会让事件在滞后位置生效）；
+        /// 且要求该实体确实处于主机干预集（否则返回 false，事件按原版处理）。
+        /// </summary>
+        public bool TryConsumeEventPose(uint entityId, out RemotePose pose)
         {
-            float now = Time.unscaledTime;
-            RemotePose p;
-            if (preferEvent && _eventPoses.TryGetValue(entityId, out p) &&
-                now - p.ReceivedAt <= EventPosePreferSeconds)
-            {
-                pose = p;
-                return true;
-            }
-            if (_remotePoses.TryGetValue(entityId, out p) && now - p.ReceivedAt <= RemotePoseMaxAgeSeconds)
-            {
-                pose = p;
-                return true;
-            }
             pose = default(RemotePose);
+            RemotePose p;
+            if (!_eventPoses.TryGetValue(entityId, out p))
+            {
+                return false;
+            }
+            float now = Time.unscaledTime;
+            if (now - p.ReceivedAt > EventPoseFreshSeconds || !IsEntityIntervening(entityId))
+            {
+                return false;
+            }
+            _eventPoses.Remove(entityId);
+            pose = p;
+            return true;
+        }
+
+        private bool IsEntityIntervening(uint entityId)
+        {
+            foreach (KeyValuePair<IOnlineMultiplayerSessionUserId, uint> kv in _entityByUser)
+            {
+                if (kv.Value == entityId && _interveningUsers.Contains(kv.Key))
+                {
+                    return true;
+                }
+            }
             return false;
         }
 
         /// <summary>主机：取并消费该厨师最近一次事件物品快照；匹配物品实体（传 0 表示不限）且未超时。</summary>
         public bool TryTakeEventItem(uint chefEntityId, uint itemEntityId, float now,
-                                     out uint snapshotItemId, out Vector3 position, out Vector3 forward)
+                                     out uint snapshotItemId, out Vector3 position, out Vector3 forward,
+                                     out Vector3 velocity)
         {
             snapshotItemId = 0;
             position = Vector3.zero;
             forward = Vector3.forward;
+            velocity = Vector3.zero;
             EventItemSnapshot snap;
             if (!_eventItems.TryGetValue(chefEntityId, out snap))
             {
@@ -1058,6 +793,7 @@ namespace SyncPatchOC2.Net
             snapshotItemId = snap.ItemEntityId;
             position = snap.Position;
             forward = snap.Forward;
+            velocity = snap.Velocity;
             return true;
         }
 
@@ -1080,6 +816,7 @@ namespace SyncPatchOC2.Net
             EventItemSnapshot snap = new EventItemSnapshot();
             snap.ItemEntityId = msg.LastSeq;
             snap.Position = msg.Position;
+            snap.Velocity = msg.Velocity;
             snap.Forward = msg.Forward;
             snap.ReceivedAt = now;
             _eventItems[msg.EntityId] = snap;
@@ -1211,19 +948,12 @@ namespace SyncPatchOC2.Net
             _lastAckTime = 0f;
             _lastHelloTime = 0f;
             _lastCoordTime = -999f;
-            _lastEventCoordTime = 0f;
             _coordSeq = 0;
             _eventItemSeq = 0;
             _lastRtt = 0f;
             _triggerTimes.Clear();
             _lastLocalPosValid = false;
             _forcedMoveSuppressUntil = 0f;
-            _walkSending = false;
-            _walkHasTarget = false;
-            _walkPathTime = 0f;
-            _walkLastSentAt = 0f;
-            _walkStopPending = 0;
-            _walkNavMissingLogged = false;
             if (wasIntervening)
             {
                 _csv.Append("client", newId, "intervene_end", 0f, 0, 0f, "reason=entity_changed");
@@ -1845,16 +1575,6 @@ namespace SyncPatchOC2.Net
 
         private void ResetAll()
         {
-            if (_walkSending)
-            {
-                try
-                {
-                    SendZeroAxisPacket(_bridge.GetClient());
-                }
-                catch
-                {
-                }
-            }
             _readyUsers.Clear();
             _lastSeqByUser.Clear();
             _entityByUser.Clear();
@@ -1876,7 +1596,6 @@ namespace SyncPatchOC2.Net
             _lastAckTime = 0f;
             _lastHelloTime = 0f;
             _lastCoordTime = -999f;
-            _lastEventCoordTime = 0f;
             _lastResidualCsvTime = 0f;
             _intervenedAt = 0f;
             _cooldownUntil = 0f;
@@ -1890,16 +1609,6 @@ namespace SyncPatchOC2.Net
             _lastLocalPos = Vector3.zero;
             _lastLocalPosTime = 0f;
             _forcedMoveSuppressUntil = 0f;
-            _walkSending = false;
-            _walkHasTarget = false;
-            _walkTarget = Vector3.zero;
-            _walkPathTime = 0f;
-            _walkLastSentAt = 0f;
-            _walkLastRotation = Quaternion.identity;
-            _walkLastUnderControl = true;
-            _walkStopPending = 0;
-            _walkStopNextAt = 0f;
-            _walkNavMissingLogged = false;
         }
 
         private static string SafeName(IOnlineMultiplayerSessionUserId user)

@@ -35,6 +35,9 @@ namespace SyncPatchOC2.Patch
         private static bool s_EventBorrowActive;
         private static int s_EventBorrowDepth;
         private static HostAuthority.PoseBorrow s_EventBorrow;
+        private static bool s_EventDiagActive;
+        private static string s_EventDiagAction;
+        private static uint s_EventDiagChefId;
 
         public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
                                       ChannelHub hub, CircuitBreaker circuit, DiagnosticCsv csv)
@@ -313,6 +316,7 @@ namespace SyncPatchOC2.Patch
         /// <summary>
         /// v0.1.1 客机：投掷/放置按键消息发出前（ClientMessenger.ChefEventMessage 前缀）调用，
         /// 立刻补发一条带当前姿态与 IsEvent 的 coord。只在补丁生效（ack 握手完成）时发送。
+        /// v0.1.7：松手（Take，即无目标时自由放下）也补发；发送不再节流，每个事件独立一条。
         /// </summary>
         public static void NotifyClientChefEvent(ChefEventMessage.ChefEventType type)
         {
@@ -324,14 +328,16 @@ namespace SyncPatchOC2.Patch
             {
                 return;
             }
-            if (type != ChefEventMessage.ChefEventType.Place && type != ChefEventMessage.ChefEventType.Throw)
+            if (type != ChefEventMessage.ChefEventType.Place &&
+                type != ChefEventMessage.ChefEventType.Throw &&
+                type != ChefEventMessage.ChefEventType.Take)
             {
                 return;
             }
             try
             {
                 s_Hub.SendEventPose();
-                // v0.1.6：同瞬间补发携带物品本体世界位姿，让主机投掷/放置的起点更精确
+                // v0.1.6：同瞬间补发携带物品本体世界位姿与速度，让主机投掷/放置/放下的起点与初速更精确
                 s_Hub.SendEventItemPose();
             }
             catch (Exception ex)
@@ -389,6 +395,7 @@ namespace SyncPatchOC2.Patch
             {
                 return;
             }
+            s_EventDiagActive = false;
             try
             {
                 ChefEventMessage msg = serialisable as ChefEventMessage;
@@ -407,37 +414,52 @@ namespace SyncPatchOC2.Patch
                 {
                     return;
                 }
-                bool isPlaceOrThrow = action == "Place" || action == "Throw";
-                RemotePose pose;
-                if (!s_Hub.TryGetRemotePose(msg.ChefEntityID, isPlaceOrThrow, out pose))
+                bool isItemAction = action == "Place" || action == "Throw" || action == "Take";
+                if (!isItemAction)
                 {
+                    return;
+                }
+                // v0.1.7 诊断：事件处理返回后记录厨师是否仍携带物品（held=1 表示原版判定未生效/被拒绝）
+                s_EventDiagActive = true;
+                s_EventDiagAction = action;
+                s_EventDiagChefId = msg.ChefEntityID;
+                // v0.1.7：只消费该角色新鲜的事件姿态（一次性），不再回退普通 coord 的陈旧姿态
+                RemotePose pose;
+                if (!s_Hub.TryConsumeEventPose(msg.ChefEntityID, out pose))
+                {
+                    if (s_Csv != null)
+                    {
+                        s_Csv.Append("host", msg.ChefEntityID, "event_pose", 0f, 0, 0f,
+                            "action=" + action + ";matched=none;applied=0;item=na;vel=0;lag_ms=-1");
+                    }
                     return;
                 }
                 bool hasItemPose = false;
                 uint eventItemEntityId = 0;
                 Vector3 eventItemPos = Vector3.zero;
                 Vector3 eventItemForward = Vector3.forward;
-                if (isPlaceOrThrow)
+                Vector3 eventItemVelocity = Vector3.zero;
+                uint snapItemId;
+                Vector3 snapPos;
+                Vector3 snapForward;
+                Vector3 snapVelocity;
+                // Place/Take 的 EntityID 是放置目标/空，不是携带物品，传 0 表示按厨师取最近事件物品；
+                // Throw 的 EntityID 即被投出的物品，按实体匹配避免拿错。
+                uint expectItem = action == "Throw" ? msg.EntityID : 0u;
+                if (s_Hub.TryTakeEventItem(msg.ChefEntityID, expectItem, Time.unscaledTime,
+                                           out snapItemId, out snapPos, out snapForward, out snapVelocity))
                 {
-                    uint snapItemId;
-                    Vector3 snapPos;
-                    Vector3 snapForward;
-                    // Place 的 EntityID 是放置目标而非携带物品，传 0 表示按厨师取最近事件物品
-                    uint expectItem = action == "Place" ? 0u : msg.EntityID;
-                    if (s_Hub.TryTakeEventItem(msg.ChefEntityID, expectItem, Time.unscaledTime,
-                                               out snapItemId, out snapPos, out snapForward))
-                    {
-                        hasItemPose = true;
-                        eventItemEntityId = snapItemId;
-                        eventItemPos = snapPos;
-                        eventItemForward = snapForward;
-                    }
+                    hasItemPose = true;
+                    eventItemEntityId = snapItemId;
+                    eventItemPos = snapPos;
+                    eventItemForward = snapForward;
+                    eventItemVelocity = snapVelocity;
                 }
                 HostAuthority.PoseBorrow borrow;
                 bool usedExactItem;
                 bool applied = HostAuthority.TryBeginEventPoseBorrow(
                     msg.ChefEntityID, pose.Position, pose.Velocity, pose.Forward, s_Config,
-                    hasItemPose, eventItemEntityId, eventItemPos, eventItemForward,
+                    hasItemPose, eventItemEntityId, eventItemPos, eventItemForward, eventItemVelocity,
                     out borrow, out usedExactItem);
                 if (applied)
                 {
@@ -452,9 +474,10 @@ namespace SyncPatchOC2.Patch
                 float lagMs = Mathf.Max(0f, (Time.unscaledTime - pose.ReceivedAt) * 1000f);
                 s_Csv.Append("host", msg.ChefEntityID, "event_pose", 0f, pose.Seq, 0f,
                     "action=" + action +
-                    ";matched=" + (pose.IsEvent ? "event" : "last") +
+                    ";matched=event" +
                     ";applied=" + (applied ? "1" : "0") +
-                    ";item=" + (!isPlaceOrThrow ? "na" : (usedExactItem ? "exact" : (hasItemPose ? "rigid" : "none"))) +
+                    ";item=" + (usedExactItem ? "exact" : (hasItemPose ? "rigid" : "none")) +
+                    ";vel=" + (eventItemVelocity.sqrMagnitude > 0.0001f ? "1" : "0") +
                     ";lag_ms=" + lagMs.ToString("F1", CultureInfo.InvariantCulture));
             }
             catch (Exception ex)
@@ -466,6 +489,10 @@ namespace SyncPatchOC2.Patch
         /// <summary>原版 OnChefEvent 返回后立刻还原事件瞬间借用的主机位姿（含异常路径的配对深度）。</summary>
         public static void OnHostChefEventPostfix()
         {
+            if (s_EventDiagActive && (!s_EventBorrowActive || s_EventBorrowDepth <= 1))
+            {
+                EmitHostEventResult();
+            }
             if (!s_EventBorrowActive)
             {
                 return;
@@ -485,6 +512,30 @@ namespace SyncPatchOC2.Patch
             }
             s_EventBorrowActive = false;
             s_EventBorrowDepth = 0;
+        }
+
+        /// <summary>
+        /// v0.1.7 诊断：事件处理结束后记录主机侧厨师是否仍携带物品。
+        /// Throw/Take 成功应不再携带（held=0）；held=1 说明原版侧判定未生效（例如
+        /// IsHeldItemInsideStaticCollision 为真或未持有物品），供两机实测定位事件丢失。
+        /// </summary>
+        private static void EmitHostEventResult()
+        {
+            s_EventDiagActive = false;
+            try
+            {
+                if (s_Csv == null || s_EventDiagAction == null)
+                {
+                    return;
+                }
+                bool held = HostAuthority.IsCarryingAnyItem(s_EventDiagChefId);
+                s_Csv.Append("host", s_EventDiagChefId, "event_result", 0f, 0, 0f,
+                    "action=" + s_EventDiagAction + ";held=" + (held ? "1" : "0"));
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("host.event_result", ex);
+            }
         }
 
         private static string HostEventAction(ChefEventMessage.ChefEventType type)
