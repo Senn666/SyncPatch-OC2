@@ -10,7 +10,9 @@ namespace SyncPatchOC2.Net
     /// ProtocolVersion=5（旧版 v4 包直接丢弃并在日志限流提示，v0.2.0 与 ≤v0.1.8 不互通）：
     /// - 默认常驻客机权威：握手后客机持续上报 coord（位置/朝向），主机平滑跟随并同步速度；
     /// - Ack.Ready=false 表示主机看门狗/强制位移撤销干预，客机收到后立刻恢复原版纠正；
-    /// - Heartbeat 的 EchoTime 字段复为客机上报的最近 RTT（秒，仅供主机看门狗诊断参考）。
+    /// - Heartbeat 的 EchoTime 字段复为客机上报的最近 RTT（秒，仅供主机看门狗诊断参考）；
+    /// - v0.2.1（协议仍 v5，报文布局不变）：事件物品包只在 Throw/Take 时发送，Seq 必须等于配对的
+    ///   事件 coord 的 Seq（主机据此 1:1 绑定同一次事件）；Velocity 字段保留但恒为 0，不再使用。
     /// </summary>
     internal sealed class SyncMessage : Serialisable
     {
@@ -20,7 +22,7 @@ namespace SyncPatchOC2.Net
         public const byte OpcodeConverged = 4; // v0.1.3 起停用（保留编号）
         public const byte OpcodeHeartbeat = 5;
         public const byte OpcodeEcho = 6;
-        public const byte OpcodeEventItem = 7; // v0.1.6：投掷/放置事件瞬间的物品实体位姿（复用同一报文布局，旧版按未知 opcode 忽略）
+        public const byte OpcodeEventItem = 7; // v0.2.1：仅 Throw/Take 事件瞬间的物品实体位姿（Seq 绑定配对事件 coord 的 Seq）
 
         public const ushort ProtocolVersion = 5;
 
@@ -137,9 +139,10 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// v0.1.6 事件物品位姿：复用既有布局（不改 wire format）——
-        /// EntityId=厨师实体，LastSeq=物品实体，Position=物品世界位置，Velocity=物品刚体速度，
-        /// Forward=物品水平朝向，Seq=事件物品包独立序号；v0.2.0 起随协议 v5 一同增加末尾 1 bit（恒 false）。
+        /// 事件物品位姿（v0.2.1，复用既有布局、不改 wire format）：
+        /// EntityId=厨师实体，LastSeq=物品实体，Position=物品世界位置，Forward=物品水平朝向，
+        /// Seq=配对的同一次事件 coord 的 Seq（绑定键）；Velocity 保留恒为 0（不再上报/继承物品速度）。
+        /// 仅 Throw/Take 发送（Place 的物品落点交给原版吸附逻辑）。
         /// </summary>
         public static SyncMessage EventItem(uint chefEntityId, uint itemEntityId, Vector3 position, Vector3 velocity,
                                             Vector3 forward, float time, uint seq)

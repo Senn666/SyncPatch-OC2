@@ -1,3 +1,4 @@
+using System;
 using HarmonyLib;
 using SyncPatchOC2.Diagnostics;
 using Team17.Online.Multiplayer.Messaging;
@@ -37,6 +38,24 @@ namespace SyncPatchOC2.Patch
         private static void Postfix(ServerPlayerControlsImpl_Default __instance)
         {
             InteractionProbe.OnHostChefEventEnd(__instance);
+        }
+    }
+
+    /// <summary>
+    /// v0.2.1：客机 ClientPlayerAttachmentCarrier.TakeItem(PlayerAttachTarget) 前缀——
+    /// 服务器确认收起携带物、客户端即将把物品从手下移除前抓取位姿（供同帧事件物品包兜底）。
+    /// 只读，不修改参数或返回值。
+    /// </summary>
+    [HarmonyPatch(typeof(ClientPlayerAttachmentCarrier), "TakeItem", new Type[] { typeof(PlayerAttachTarget) })]
+    internal static class ProbeClientTakeItemPatch
+    {
+        private static void Prefix(ClientPlayerAttachmentCarrier __instance, PlayerAttachTarget __0)
+        {
+            if (__instance == null)
+            {
+                return;
+            }
+            PatchRuntime.NotifyClientTakeItem(__instance.gameObject, __instance, __0);
         }
     }
 

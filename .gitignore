@@ -4,6 +4,9 @@ docs/reverse-notes.md
 OC2_SyncPatch_规划书_2026-12-18.md
 SyncPatch-OC2_交接说明.md
 
+# 本地实测 CSV（不入库）
+diagnostics*.csv
+
 # 工作区内部数据
 .workbuddy/
 

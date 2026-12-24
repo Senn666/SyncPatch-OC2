@@ -1,16 +1,16 @@
 # OC2 SyncPatch
 
-面向私人联机场景的坐标同步机制研究插件（客户端权威改造）：握手完成后由客机持续上报自身位置/朝向/速度、跳过原版纠偏，主机按物理帧有界平滑跟随并同步刚体速度，使客机的操作手感不再受主机旧位置回拉；投掷/放置/松手按事件瞬间携带物品的精确位姿与速度处理；重生/大炮/传送门等强制位移立即撤销并短暂交还原版；全程只改玩家位姿同步，不改分数、配方、工序、操作速度与物品判定逻辑。独立实现，开源发布。
+面向私人联机场景的坐标同步机制研究插件（客户端权威改造）：握手完成后由客机持续上报自身位置/朝向/速度、跳过原版纠偏，主机按物理帧有界平滑跟随并同步刚体速度，使客机的操作手感不再受主机旧位置回拉；投掷/松手（自由放下）按事件瞬间携带物品的精确位姿处理，放置落点交回原版吸附；重生/大炮/传送门等强制位移立即撤销并短暂交还原版；全程只改玩家位姿同步，不改分数、配方、工序、操作速度与物品判定逻辑。独立实现，开源发布。
 
-> **安装要求：主机与所有已安装客机必须同时安装 v0.2.0（协议 v5）。** 主机侧负责平滑跟随、强制位移撤销与事件物品处理，客机侧负责持续上报与跳过原版纠正，**缺任何一端都会退回原版行为或与另一端不兼容**。默认模式为常驻客机权威（握手后即生效）；可在配置中切回按需模式。
+> **安装要求：主机与所有已安装客机必须同时安装 v0.2.1（协议 v5）。** 主机侧负责平滑跟随、强制位移撤销与事件物品处理，客机侧负责持续上报与跳过原版纠正，**缺任何一端都会退回原版行为或与另一端不兼容**。默认模式为常驻客机权威（握手后即生效）；可在配置中切回按需模式。
 >
-> **版本要求：协议 v5，v0.2.0 与 v0.1.8 及更早版本不互通**（异版本包直接丢弃，握手失败显示红色「监测中」，日志限流提示「丢弃异版本包 vX」）。请确保主机与每一台客机使用同一版本 v0.2.0。
+> **版本要求：协议 v5，与 v0.1.8 及更早版本不互通**（异版本包直接丢弃，握手失败显示红色「监测中」，日志限流提示「丢弃异版本包 vX」）。v0.2.0 与 v0.2.1 报文可互通，但事件物品语义依赖两端 v0.2.1，请确保主机与每一台客机使用同一版本 **v0.2.1**。
 
 ## 范围
 
 - 目标现象：主机权威架构下，客机移动已被网络延迟/丢包打断，主机仍以旧位置纠正客机，表现为“往前走一步又被拉回”。
 - v0.2.0 起默认**常驻客机权威**：握手完成即由客机跳过原版纠正，按 `坐标上报频率`（默认 30Hz）持续上报位置/朝向/速度；主机在物理帧按指数趋近（默认半衰期 40ms、最高 15m/s、转向 1440°/s）用 `MovePosition/MoveRotation` 平滑跟随，并把刚体 `velocity` / `angularVelocity` 同步为实际推进速度（速度连续，推挤/松手继承真实速度），跟随期临时开启刚体插值、退出还原；仅在强制位移、看门狗硬上限、熔断、关开关、断链时退出并短暂交还原版，窗口结束自动重新介入。
-- 投掷/放置/松手（自由放下）瞬间，客机补发事件姿态与携带物品位姿+速度，主机在原版事件处理前临时借用（角色+携带物品本体与物理容器；物品匹配时按精确位姿放置），事件返回后还原角色、仍携带的物品一并还原、已投出/放下的物品留在事件位姿并继承松手速度（走动中放下会被甩出而非落原地）。
+- 投掷/松手（自由放下）瞬间，客机补发事件姿态，并仅在物品确实挂在厨师手下时补发物品位姿（绑定同一次事件，不发速度；放置 `Place` 只借角色姿态）；主机在原版事件处理前临时借用（角色+携带物品本体与物理容器；`Throw`/`Take` 且物品仍挂在手上、实体匹配时按精确位姿处理），事件返回后还原角色与父节点未变的携带物品，已投出/放下的物品留在事件位姿由原版物理接管——**不再继承松手速度**（走动中松手改为落在松手瞬间的位置自然下落）。
 - 检测到重生/大炮/传送门等强制位移立即撤销干预并短暂交还原版，防止被拉回；仅当跟随后的残差 >1.5m 持续 ≥3 秒这类无法自行收敛的偏差才由主机看门狗兜底撤销干预；**不向原版输入通道注入任何合成按键/移动轴**。
 - 仍保留按需模式（`按需介入 → 常开模式=false`）：平时完全按原版运行并只读观察原版实际纠正量，检测到反复回弹才临时介入、稳定后交还（v0.1.8 行为）。
 - **仅改玩家位姿与携带物品的事件姿态输入，不改分数、配方、工序、操作速度与物品判定逻辑。**
@@ -104,18 +104,19 @@
 
 ## 测试
 
-实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.2.0 改动说明见 `docs/changelog-v0.2.0.md`（v0.1.8 见 `docs/changelog-v0.1.8.md`，v0.1.7 见 `docs/changelog-v0.1.7.md`，v0.1.6 见 `docs/changelog-v0.1.6.md`，v0.1.5 见 `docs/changelog-v0.1.5.md`，v0.1.4 见 `docs/changelog-v0.1.4.md`，v0.1.3 见 `docs/changelog-v0.1.3.md`）。诊断 CSV 口径见 `docs/diagnostics.md`。
+实测步骤与预期见 `docs/test-card.md`；勾选式验收清单见 `docs/test-checklist.md`；v0.2.1 改动说明见 `docs/changelog-v0.2.1.md`（v0.2.0 见 `docs/changelog-v0.2.0.md`，v0.1.8 见 `docs/changelog-v0.1.8.md`，v0.1.7 见 `docs/changelog-v0.1.7.md`，v0.1.6 见 `docs/changelog-v0.1.6.md`，v0.1.5 见 `docs/changelog-v0.1.5.md`，v0.1.4 见 `docs/changelog-v0.1.4.md`，v0.1.3 见 `docs/changelog-v0.1.3.md`）。诊断 CSV 口径见 `docs/diagnostics.md`。
 
 ## Disclaimer
 
 This project is an independent, non-commercial research implementation for private/local use.
 It changes how player positions, orientations and carried-item event poses are synchronised. By default
-(v0.2.0) it uses a persistent client-authoritative scheme: after handshake the reporting client continuously
+(v0.2.1) it uses a persistent client-authoritative scheme: after handshake the reporting client continuously
 sends its pose and skips vanilla corrections while the host follows it each physics frame with bounded
 smoothing and synchronized velocities; it falls back to vanilla behaviour for forced moves (respawn,
 cannons, portals), watchdogs or circuit breakers. The optional on-demand mode runs vanilla by default and
-only intervenes temporarily when repeated rubber-banding is detected. Both the host and all installed
-clients must run the same version (protocol v5); participants should be informed about the change.
+only intervenes temporarily when repeated rubber-banding is detected. Event item poses are applied only on
+Throw/Take release events when the item is genuinely held, with no velocity injection. Both the host and all installed
+clients must run the same version (v0.2.1, protocol v5); participants should be informed about the change.
 It is not affiliated with, endorsed by, or connected to Team17 Limited or Ghost Town Games Ltd.
 All game names, code, and assets remain the property of their respective copyright holders.
 Modifying the game client may violate the game's End User License Agreement; any account or

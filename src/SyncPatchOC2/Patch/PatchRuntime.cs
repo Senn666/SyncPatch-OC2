@@ -396,7 +396,8 @@ namespace SyncPatchOC2.Patch
         /// <summary>
         /// v0.1.1 客机：投掷/放置按键消息发出前（ClientMessenger.ChefEventMessage 前缀）调用，
         /// 立刻补发一条带当前姿态与 IsEvent 的 coord。只在补丁生效（ack 握手完成）时发送。
-        /// v0.1.7：松手（Take，即无目标时自由放下）也补发；发送不再节流，每个事件独立一条。
+        /// v0.2.1（对齐参照路线）：只有 Throw/Take 才另发绑定同一次事件 Seq 的物品位姿（Place 不发），
+        /// 投掷/松手后的速度完全交回原版物理。
         /// </summary>
         public static void NotifyClientChefEvent(ChefEventMessage.ChefEventType type)
         {
@@ -416,13 +417,56 @@ namespace SyncPatchOC2.Patch
             }
             try
             {
-                s_Hub.SendEventPose();
-                // v0.1.6：同瞬间补发携带物品本体世界位姿与速度，让主机投掷/放置/放下的起点与初速更精确
-                s_Hub.SendEventItemPose();
+                uint eventSeq = s_Hub.SendEventPose();
+                if (eventSeq != 0 && (type == ChefEventMessage.ChefEventType.Throw ||
+                                      type == ChefEventMessage.ChefEventType.Take))
+                {
+                    s_Hub.SendEventItemPose(eventSeq);
+                }
             }
             catch (Exception ex)
             {
                 SafeRecord("client.event_pose", ex);
+            }
+        }
+
+        /// <summary>
+        /// v0.2.1 客机：ClientPlayerAttachmentCarrier.TakeItem 前缀（服务器确认收起携带物、客户端
+        /// 即将把物品从手下移除前）调用；仅当物品仍挂在厨师 transform 子节点下时记下实体与位姿，
+        /// 供同帧事件物品包兜底（对齐参照路线 CaptureItem 的 TakeItem 前缀抓取）。
+        /// </summary>
+        public static void NotifyClientTakeItem(GameObject chef, ClientPlayerAttachmentCarrier carrier,
+                                                PlayerAttachTarget target)
+        {
+            if (target != PlayerAttachTarget.Default)
+            {
+                return;
+            }
+            if (!s_Initialised || !s_Config.PatchEnabled.Value || s_Circuit.IsTripped || s_Hub == null)
+            {
+                return;
+            }
+            if (s_Role == null || !s_Role.IsClient || chef == null || carrier == null)
+            {
+                return;
+            }
+            try
+            {
+                GameObject itemGo = carrier.InspectCarriedItem(PlayerAttachTarget.Default);
+                if (itemGo == null || !itemGo.transform.IsChildOf(chef.transform))
+                {
+                    return;
+                }
+                uint itemEntityId = EntitySerialisationRegistry.GetId(itemGo);
+                if (itemEntityId == 0)
+                {
+                    return;
+                }
+                s_Hub.RememberClientTakeItem(itemEntityId, itemGo.transform.position, itemGo.transform.forward);
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("client.take_item", ex);
             }
         }
 
@@ -455,10 +499,15 @@ namespace SyncPatchOC2.Patch
         }
 
         /// <summary>
-        /// v0.1.3 主机：原版 OnChefEvent 处理前（Prefix），临时把主机侧该角色位姿借用为客机最近上报的
+        /// 主机：原版 OnChefEvent 处理前（Prefix），临时把主机侧该角色位姿借用为客机最近上报的
         /// 事件瞬间姿态（位置/速度/朝向），让原版放置/投掷判定按客机按下瞬间计算。
+        /// v0.2.1（对齐参照路线）：
+        /// - Place 只借角色位姿，不动物品（落点交给原版吸附/放置逻辑）；
+        /// - Throw/Take 只有在物品包与本次事件 coord 同 Seq、主机侧物品仍挂在手上（attached + 厨师子节点）、
+        ///   实体匹配（Throw 还要求 msg.EntityID 即该物品）时才应用客机物品位姿，否则整体不借用；
+        /// - 不写/不继承任何物品速度。
         /// 调用返回立刻在 Postfix 还原主机原值（主机显示仍走原版逐帧模拟，不跳变、不漂移）。
-        /// CSV 记 event_pose（matched=event|last / applied=1|0 / lag_ms）。
+        /// CSV 记 event_pose（matched=event|none / applied=1|0 / item=exact|none|na / lag_ms）。
         /// </summary>
         public static void OnHostChefEventPrefix(ServerPlayerControlsImpl_Default instance, Serialisable serialisable)
         {
@@ -510,36 +559,56 @@ namespace SyncPatchOC2.Patch
                     if (s_Csv != null)
                     {
                         s_Csv.Append("host", msg.ChefEntityID, "event_pose", -1f, -1, -1f,
-                            "action=" + action + ";matched=none;applied=0;item=na;vel=0;lag_ms=-1");
+                            "action=" + action + ";matched=none;applied=0;item=na;lag_ms=-1");
                     }
                     return;
                 }
-                bool hasItemPose = false;
+
+                bool applyItem = false;
                 uint eventItemEntityId = 0;
                 Vector3 eventItemPos = Vector3.zero;
                 Vector3 eventItemForward = Vector3.forward;
-                Vector3 eventItemVelocity = Vector3.zero;
-                uint snapItemId;
-                Vector3 snapPos;
-                Vector3 snapForward;
-                Vector3 snapVelocity;
-                // Place/Take 的 EntityID 是放置目标/空，不是携带物品，传 0 表示按厨师取最近事件物品；
-                // Throw 的 EntityID 即被投出的物品，按实体匹配避免拿错。
-                uint expectItem = action == "Throw" ? msg.EntityID : 0u;
-                if (s_Hub.TryTakeEventItem(msg.ChefEntityID, expectItem, Time.unscaledTime,
-                                           out snapItemId, out snapPos, out snapForward, out snapVelocity))
+                if (action == "Throw" || action == "Take")
                 {
-                    hasItemPose = true;
-                    eventItemEntityId = snapItemId;
-                    eventItemPos = snapPos;
-                    eventItemForward = snapForward;
-                    eventItemVelocity = snapVelocity;
+                    // v0.2.1（对齐参照路线）：Throw/Take 才应用客机物品位姿，且必须同时满足：
+                    // 1) 物品包 BoundSeq == 本次事件 coord 的 Seq（TryTakeEventItem 内校验）；
+                    // 2) 主机侧该厨师手上确实挂着物品（attached + 厨师子节点；Throw 还要求 msg.EntityID 一致）；
+                    // 3) 快照的物品实体与主机侧携带物实体一致。
+                    uint expectItem = action == "Throw" ? msg.EntityID : 0u;
+                    uint heldItemId;
+                    uint snapItemId;
+                    Vector3 snapPos;
+                    Vector3 snapForward;
+                    if (HostAuthority.TryGetAttachedHeldItem(msg.ChefEntityID, expectItem, out heldItemId) &&
+                        s_Hub.TryTakeEventItem(msg.ChefEntityID, pose.Seq, out snapItemId, out snapPos, out snapForward) &&
+                        snapItemId == heldItemId)
+                    {
+                        applyItem = true;
+                        eventItemEntityId = snapItemId;
+                        eventItemPos = snapPos;
+                        eventItemForward = snapForward;
+                    }
+                    if (!applyItem)
+                    {
+                        // 参照路线：松手/投掷类事件没有有效物品快照时整体不借用，事件按原版在主机侧处理
+                        if (s_Csv != null)
+                        {
+                            float failLagMs = Mathf.Max(0f, (Time.unscaledTime - pose.ReceivedAt) * 1000f);
+                            s_Csv.Append("host", msg.ChefEntityID, "event_pose", -1f, pose.Seq, -1f,
+                                "action=" + action +
+                                ";matched=event;applied=0;item=none;lag_ms=" +
+                                failLagMs.ToString("F1", CultureInfo.InvariantCulture));
+                        }
+                        return;
+                    }
                 }
+
+                // Place：applyItem=false → 只借角色位姿，携带物品随刚体变换移动，不改精确落点
                 HostAuthority.PoseBorrow borrow;
                 bool usedExactItem;
                 bool applied = HostAuthority.TryBeginEventPoseBorrow(
                     msg.ChefEntityID, pose.Position, pose.Velocity, pose.Forward, s_Config,
-                    hasItemPose, eventItemEntityId, eventItemPos, eventItemForward, eventItemVelocity,
+                    applyItem, eventItemEntityId, eventItemPos, eventItemForward,
                     out borrow, out usedExactItem);
                 if (applied)
                 {
@@ -556,8 +625,7 @@ namespace SyncPatchOC2.Patch
                     "action=" + action +
                     ";matched=event" +
                     ";applied=" + (applied ? "1" : "0") +
-                    ";item=" + (usedExactItem ? "exact" : (hasItemPose ? "rigid" : "none")) +
-                    ";vel=" + (eventItemVelocity.sqrMagnitude > 0.0001f ? "1" : "0") +
+                    ";item=" + (action == "Place" ? "na" : (usedExactItem ? "exact" : "none")) +
                     ";lag_ms=" + lagMs.ToString("F1", CultureInfo.InvariantCulture));
             }
             catch (Exception ex)

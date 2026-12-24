@@ -22,9 +22,11 @@ namespace SyncPatchOC2.Net
     /// - 实际效果：干预期用 GetServerGap×num6 估算原版本帧会施加的纠正量，≥阈值（默认 0.05m）算一次效果，
     ///   即时生效并保持默认 2s；状态随 coord 末尾 1 bit（协议 v5）上报，主机镜像并自行保持，驱动 HUD/CSV
     /// - 主机跟随：按物理帧指数趋近（默认 40ms 半衰期、15m/s、1440°/s 上限）用 MovePosition/MoveRotation，
-    ///   并把 rigidbody.velocity/angularVelocity 同步为实际推进速度，保持速度连续（物品推挤/松手继承用）
-    /// - 事件姿态借用：Place/Throw/Take 瞬间补发姿态与 OpcodeEventItem 物品位姿+速度，主机临时借用角色、
-    ///   携带物品与物理容器，返回后还原仍携带的；已投出/放下的物品留在事件位姿并继承速度
+    ///   并把 rigidbody.velocity/angularVelocity 同步为实际推进速度，保持主机副本速度连续（v0.2.1 起不再用于物品松手速度继承）
+    /// - 事件姿态借用：Place/Throw/Take 瞬间补发事件 coord；Throw/Take 另补发 OpcodeEventItem 物品位姿
+    ///   （v0.2.1：绑定同一次事件 coord 的 Seq、仅当客户端物品确实是厨师子节点才附带、不再上报速度；
+    ///   主机只对 Throw/Take 应用且要求主机侧物品仍挂在手上并实体匹配，Place 只借角色姿态；
+    ///   返回后仅还原父节点未变的携带物品，已投出/放下的留在事件位姿，不碰任何速度）
     /// - 强制位移回退（v0.1.6）：重生/kinematic/控件失活/异常跳变 → 主机撤销并 Ack(Ready=false)，客机抑制
     /// - 主机看门狗（v0.1.4）：跟随残差持续超硬上限（默认 1.5m/3s）撤销干预兜底
     /// - 心跳超时、换关实体变化、异常熔断、异版本包限流记录、CSV 诊断（v0.2.0 新表结构）
@@ -75,7 +77,7 @@ namespace SyncPatchOC2.Net
         // 主机侧：实体 -> 最近一次 IsEvent 上报姿态（独立缓存，避免被随后的普通 coord 覆盖）
         private readonly Dictionary<uint, RemotePose> _eventPoses = new Dictionary<uint, RemotePose>();
 
-        // 主机侧：厨师实体 -> 最近一次事件物品快照（OpcodeEventItem，投掷/放置瞬间的物品实体位姿）
+        // 主机侧：厨师实体 -> 最近一次事件物品快照（OpcodeEventItem，仅 Throw/Take 发送）
         private readonly Dictionary<uint, EventItemSnapshot> _eventItems =
             new Dictionary<uint, EventItemSnapshot>();
 
@@ -88,9 +90,10 @@ namespace SyncPatchOC2.Net
         {
             public uint ItemEntityId;
             public Vector3 Position;
-            public Vector3 Velocity;
             public Vector3 Forward;
             public float ReceivedAt;
+            /// <summary>配对的同一次事件 coord 的 Seq（主机按此 1:1 绑定，防跨事件串包）。</summary>
+            public uint BoundSeq;
         }
 
         private struct HostFollowState
@@ -117,10 +120,16 @@ namespace SyncPatchOC2.Net
         private float _cooldownUntil;
         private float _handoverStableSince = -1f;
         private uint _coordSeq;
-        private uint _eventItemSeq;
         private float _lastRtt;
         private readonly Queue<float> _triggerTimes = new Queue<float>();
         private int _lastDroppedVersion = int.MinValue;
+        // v0.2.1 客机：TakeItem 前缀同帧抓取（服务器确认收起携带物、物品将脱离厨师子节点前）
+        private bool _takeItemCaptureValid;
+        private uint _takeItemCaptureChef;
+        private uint _takeItemCaptureItem;
+        private Vector3 _takeItemCapturePosition;
+        private Vector3 _takeItemCaptureForward;
+        private int _takeItemCaptureFrame = -1;
         // v0.1.8：原版实际纠正量诊断窗口（供 vanilla_corr 采样）
         private float _vanillaCorrMax;
         private float _vanillaCorrMaxJump;
@@ -615,12 +624,12 @@ namespace SyncPatchOC2.Net
             SendCoordNow(client, now, false);
         }
 
-        private void SendCoordNow(Client client, float now, bool isEvent)
+        private uint SendCoordNow(Client client, float now, bool isEvent)
         {
             GameObject chef = _bridge.GetChefObject(_localEntityId);
             if (chef == null)
             {
-                return;
+                return 0;
             }
             Rigidbody rb = chef.GetComponent<Rigidbody>();
             Vector3 pos = chef.transform.position;
@@ -634,43 +643,51 @@ namespace SyncPatchOC2.Net
                 SyncMessage.Coord(_localEntityId, pos, vel, forward, sentAt, sentAt, _coordSeq, isEvent, _effectActive), true);
             _log.Debug("-> coord entity=" + _localEntityId + " seq=" + _coordSeq +
                        " event=" + isEvent + " effect=" + _effectActive + " pos=" + pos);
+            return _coordSeq;
         }
 
         /// <summary>
         /// 客机：投掷/放置/松手按键瞬间强制补发一条带姿态与 IsEvent 的 coord。
         /// 仅干预期发送（静默监测期保持完全原版，不向主机上报）；v0.1.7 起不再节流，
         /// 每次事件独立发送（避免连续操作的第二件物品拿到上一件物品的陈旧姿态）。
+        /// v0.2.1：返回本次 coord 的 Seq（0=未发送），供同一次事件的物品包绑定。
         /// </summary>
-        public void SendEventPose()
+        public uint SendEventPose()
         {
             if (_role == null || !_role.IsClient)
             {
-                return;
+                return 0;
             }
             if (_config == null || !_config.PatchEnabled.Value || (_circuit != null && _circuit.IsTripped))
             {
-                return;
+                return 0;
             }
             if (!_intervening || !_callbacksHooked || !_payloadRegistered || !_serverAcked || _localEntityId == 0)
             {
-                return;
+                return 0;
             }
             Client client = _bridge.GetClient();
             if (client == null)
             {
-                return;
+                return 0;
             }
             float now = Time.unscaledTime;
-            SendCoordNow(client, now, true);
+            return SendCoordNow(client, now, true);
         }
 
         /// <summary>
-        /// v0.1.6 客机：投掷/放置按键瞬间另发一条独立事件物品包，携带客机当时携带物品的
-        /// 实体 ID、世界位置、速度与水平朝向（同 v4 布局，新增 opcode，旧版会忽略）。
-        /// 仅干预期且已握手时发送。
+        /// 客机：Throw/Take 事件瞬间补发物品实体世界位姿（v0.2.1 语义对齐参照路线）：
+        /// - 只在物品确实挂在厨师手下（item.transform.IsChildOf(chef.transform)）时附带当前位姿；
+        ///   否则回退到同一帧 TakeItem 前缀抓到的“脱离前”位姿；都没有则不发（主机不借用，事件按原版处理）。
+        /// - 不采集/不上报任何速度（Velocity 恒 zero），投掷初速与松手物理全交回原版。
+        /// - seq 传入同一次事件 coord 的 Seq，主机据此 1:1 绑定，防跨事件串包。
         /// </summary>
-        public void SendEventItemPose()
+        public void SendEventItemPose(uint boundSeq)
         {
+            if (boundSeq == 0)
+            {
+                return;
+            }
             if (_role == null || !_role.IsClient)
             {
                 return;
@@ -695,27 +712,48 @@ namespace SyncPatchOC2.Net
             }
             try
             {
+                uint itemEntityId = 0;
+                Vector3 pos = Vector3.zero;
+                Vector3 forward = Vector3.zero;
+                bool captured = false;
+
                 ClientPlayerAttachmentCarrier carrier = chef.GetComponent<ClientPlayerAttachmentCarrier>();
                 if (carrier == null)
                 {
                     carrier = chef.GetComponentInChildren<ClientPlayerAttachmentCarrier>(true);
                 }
-                if (carrier == null)
+                if (carrier != null)
                 {
+                    GameObject itemGo = carrier.InspectCarriedItem(PlayerAttachTarget.Default);
+                    if (itemGo != null && itemGo.transform.IsChildOf(chef.transform))
+                    {
+                        uint id = EntitySerialisationRegistry.GetId(itemGo);
+                        if (id != 0)
+                        {
+                            itemEntityId = id;
+                            pos = itemGo.transform.position;
+                            forward = itemGo.transform.forward;
+                            captured = true;
+                        }
+                    }
+                }
+                if (!captured && _takeItemCaptureValid
+                    && _takeItemCaptureChef == _localEntityId
+                    && _takeItemCaptureFrame == Time.frameCount
+                    && _takeItemCaptureItem != 0)
+                {
+                    // 同帧兜底：服务器确认收起携带物瞬间（物品可能刚脱离厨师子节点）
+                    itemEntityId = _takeItemCaptureItem;
+                    pos = _takeItemCapturePosition;
+                    forward = _takeItemCaptureForward;
+                    captured = true;
+                }
+                if (!captured)
+                {
+                    _log.Debug("-> event_item skipped（物品未挂在厨师手下） bound_seq=" + boundSeq);
                     return;
                 }
-                GameObject itemGo = carrier.InspectCarriedItem(PlayerAttachTarget.Default);
-                if (itemGo == null)
-                {
-                    return;
-                }
-                uint itemEntityId = EntitySerialisationRegistry.GetId(itemGo);
-                if (itemEntityId == 0)
-                {
-                    return;
-                }
-                Vector3 pos = itemGo.transform.position;
-                Vector3 forward = itemGo.transform.forward;
+
                 forward.y = 0f;
                 if (forward.sqrMagnitude <= 1e-6f)
                 {
@@ -726,28 +764,10 @@ namespace SyncPatchOC2.Net
                 {
                     forward = Vector3.forward;
                 }
-                Rigidbody itemRb = itemGo.GetComponent<Rigidbody>();
-                if (itemRb == null)
-                {
-                    itemRb = itemGo.GetComponentInChildren<Rigidbody>(true);
-                }
-                Vector3 vel = itemRb != null ? itemRb.velocity : Vector3.zero;
-                if (vel.sqrMagnitude < 0.04f)
-                {
-                    // 携带中的物品容器多为 kinematic（速度为 0），改为继承客机厨师当前速度，
-                    // 供主机侧在松手（Take）/放下瞬间复现“走动中甩出”
-                    Rigidbody chefRb = chef.GetComponent<Rigidbody>();
-                    if (chefRb != null)
-                    {
-                        vel = chefRb.velocity;
-                        vel.y = 0f;
-                    }
-                }
                 float now = Time.unscaledTime;
-                _eventItemSeq++;
                 client.SendMessageToServer(MessageType.Example,
-                    SyncMessage.EventItem(_localEntityId, itemEntityId, pos, vel, forward, now, _eventItemSeq), true);
-                _log.Debug("-> event_item item=" + itemEntityId + " seq=" + _eventItemSeq);
+                    SyncMessage.EventItem(_localEntityId, itemEntityId, pos, Vector3.zero, forward, now, boundSeq), true);
+                _log.Debug("-> event_item item=" + itemEntityId + " bound_seq=" + boundSeq);
             }
             catch (Exception ex)
             {
@@ -757,6 +777,32 @@ namespace SyncPatchOC2.Net
                     _circuit.Record("client.event_item", ex);
                 }
             }
+        }
+
+        /// <summary>
+        /// v0.2.1 客机：ClientPlayerAttachmentCarrier.TakeItem 前缀调用——服务器确认收起携带物、
+        /// 客户端即将把物品从手下移除前，若物品仍挂在厨师子节点下则记下其位姿（同帧兜底用）。
+        /// </summary>
+        public void RememberClientTakeItem(uint itemEntityId, Vector3 position, Vector3 forward)
+        {
+            if (itemEntityId == 0 || _localEntityId == 0 || _role == null || !_role.IsClient)
+            {
+                return;
+            }
+            _takeItemCaptureValid = true;
+            _takeItemCaptureChef = _localEntityId;
+            _takeItemCaptureItem = itemEntityId;
+            _takeItemCapturePosition = position;
+            _takeItemCaptureForward = forward;
+            _takeItemCaptureFrame = Time.frameCount;
+        }
+
+        private void ClearClientTakeItemCapture()
+        {
+            _takeItemCaptureValid = false;
+            _takeItemCaptureChef = 0;
+            _takeItemCaptureItem = 0;
+            _takeItemCaptureFrame = -1;
         }
 
         /// <summary>
@@ -794,26 +840,32 @@ namespace SyncPatchOC2.Net
             return false;
         }
 
-        /// <summary>主机：取并消费该厨师最近一次事件物品快照；匹配物品实体（传 0 表示不限）且未超时。</summary>
-        public bool TryTakeEventItem(uint chefEntityId, uint itemEntityId, float now,
-                                     out uint snapshotItemId, out Vector3 position, out Vector3 forward,
-                                     out Vector3 velocity)
+        /// <summary>
+        /// 主机：取并消费与本次事件 coord（boundSeq = pose.Seq）绑定的物品快照。
+        /// v0.2.1：必须 Seq 完全一致才采用（防上一件的快照被下一次事件消费）；不再返回速度。
+        /// </summary>
+        public bool TryTakeEventItem(uint chefEntityId, uint boundSeq,
+                                     out uint snapshotItemId, out Vector3 position, out Vector3 forward)
         {
             snapshotItemId = 0;
             position = Vector3.zero;
             forward = Vector3.forward;
-            velocity = Vector3.zero;
+            if (boundSeq == 0)
+            {
+                return false;
+            }
             EventItemSnapshot snap;
             if (!_eventItems.TryGetValue(chefEntityId, out snap))
             {
                 return false;
             }
+            float now = Time.unscaledTime;
             if (now - snap.ReceivedAt > EventItemMaxAgeSeconds)
             {
                 _eventItems.Remove(chefEntityId);
                 return false;
             }
-            if (itemEntityId != 0 && snap.ItemEntityId != itemEntityId)
+            if (snap.BoundSeq != boundSeq)
             {
                 return false;
             }
@@ -821,7 +873,6 @@ namespace SyncPatchOC2.Net
             snapshotItemId = snap.ItemEntityId;
             position = snap.Position;
             forward = snap.Forward;
-            velocity = snap.Velocity;
             return true;
         }
 
@@ -841,10 +892,14 @@ namespace SyncPatchOC2.Net
             {
                 return;
             }
+            if (msg.LastSeq == 0 || msg.Seq == 0)
+            {
+                return;
+            }
             EventItemSnapshot snap = new EventItemSnapshot();
             snap.ItemEntityId = msg.LastSeq;
+            snap.BoundSeq = msg.Seq;
             snap.Position = msg.Position;
-            snap.Velocity = msg.Velocity;
             snap.Forward = msg.Forward;
             snap.ReceivedAt = now;
             _eventItems[msg.EntityId] = snap;
@@ -1208,7 +1263,7 @@ namespace SyncPatchOC2.Net
             _lastHelloTime = 0f;
             _lastCoordTime = -999f;
             _coordSeq = 0;
-            _eventItemSeq = 0;
+            ClearClientTakeItemCapture();
             _lastRtt = 0f;
             _triggerTimes.Clear();
             _vanillaCorrMax = 0f;
@@ -1325,7 +1380,7 @@ namespace SyncPatchOC2.Net
             }
             _lastDroppedVersion = v;
             _log.Warn("丢弃异版本包 v" + v + "（当前协议 v" + SyncMessage.ProtocolVersion +
-                      "）：请确保主机与所有已安装客机使用同一版本（v0.2.0 起需两端均为 v0.2.0）");
+                      "）：请确保主机与所有已安装客机使用同一版本（协议 v5：v0.2.0/v0.2.1 与 ≤v0.1.8 不互通；事件语义以 v0.2.1 两端为准）");
             _csv.Append(role, -1, "version_dropped", -1f, -1, -1f, "peer=v" + v);
         }
 
@@ -1708,7 +1763,7 @@ namespace SyncPatchOC2.Net
             {
                 body.MovePosition(current + step);
                 // v0.2.0：同步线速度为实际推进速度（受同一上限保护），保持速度连续：
-                // 车上物品/推挤/松手继承拿到的就是副本真实移动速度，而不是旧值或 0
+                // 保持主机副本速度连续（v0.2.1 起不再供物品松手继承，物品/容器速度一律不写）
                 Vector3 syncVelocity = step / dt;
                 float syncSpeed = syncVelocity.magnitude;
                 if (syncSpeed > maxSpeed && syncSpeed > 1e-6f)
@@ -1924,7 +1979,7 @@ namespace SyncPatchOC2.Net
             _cooldownUntil = 0f;
             _handoverStableSince = -1f;
             _coordSeq = 0;
-            _eventItemSeq = 0;
+            ClearClientTakeItemCapture();
             _lastRtt = 0f;
             _triggerTimes.Clear();
             _lastDroppedVersion = int.MinValue;

@@ -84,10 +84,10 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
   - 目标过期或实体不可跟（kinematic/重生/控件失活）时清理跟随状态。
   - 同时镜像客机效果位（协议 v5 `EffectActive`）：已握手客机 0.5s 内有 coord 且最近效果位在 `效果保持` 内 → 主机效果态（HUD 绿、`residual` 采样启用；`effect_start/end` 写主机行，`est_m=-1;src=peer`）。
 - **退出与重入**：强制位移（主机 `drift_revoke reason=forced_move` / 客机 `forced_move`，抑制窗口默认 2s）、看门狗硬上限（主机 `drift_revoke reason=hard` + `Ack(Ready=false)`）、熔断、关开关、链路断开；常驻模式退出后冷却为 0，窗口结束自动重新介入（`intervene_start reason=always_on`）。
-- **事件瞬间姿态与物品**：客机在 `Place / Throw / Take`（松手/自由放下）消息发出瞬间补发 `IsEvent` 姿态包（不节流，每个事件独立一条），并同一瞬间另发 `OpcodeEventItem=7` 携带携带物品的实体 ID、位姿与速度（物品刚体速度≈0 时回退为客机厨师水平速度）。主机只消费 0.45s 内新鲜事件姿态（一次性、仅当该实体处于主机干预期），事件物品缓存 1s（`Throw` 按物品实体匹配，`Place`/`Take` 传 0 取最近一条）；在原版 `OnChefEvent` 前临时借用姿态（距离 ≤ `事件姿态最大借用距离` 默认 6m），物品实体匹配则按精确位姿借用，否则按相对变换；同时把角色当前携带的物品本体与物理容器移到事件位姿；原版方法返回后还原角色主机值，仍挂在角色身上的物品与容器一并还原，已投出/放下的物品留在事件位姿；若脱离后物品容器几乎无速度（<0.5m/s 且非 kinematic）则写入客机上报的事件速度（投掷/吸附不覆盖）。CSV `event_pose`（`matched=event|none;applied=1|0;item=exact|rigid|none;vel=0|1;lag_ms=...`）与 `event_result`（`action=...;held=1|0`，`held=1` 表示原版侧未生效）。不改判定规则、不改分数与工序。
+- **事件瞬间姿态与物品（v0.2.1 对齐参照路线）**：客机在 `Place / Throw / Take`（松手/自由放下）消息发出瞬间补发 `IsEvent` 姿态包（不节流，每个事件独立一条，`Seq` 为本次事件绑定键）；**只有 `Throw`/`Take`** 再另发 `OpcodeEventItem=7` 物品包，且仅当物品 `transform.IsChildOf(chef.transform)` 才附带当前位姿（否则回退 `ClientPlayerAttachmentCarrier.TakeItem` 前缀同帧抓取的位姿；都没有则不发），物品包 `Seq` = 同一次事件 coord 的 `Seq`、`Velocity` 恒 0（不再采样/上报速度）。主机只消费 0.45s 内新鲜事件姿态（一次性、仅当该实体处于主机干预期）；`Place` 只借用角色姿态（距离 ≤ `事件姿态最大借用距离` 默认 6m），物品落点交给原版吸附/放置；`Throw`/`Take` 必须物品包 `Seq` 与事件一致（1s 内）、主机侧 `InspectCarriedItem(Default)` 的 `ServerPhysicalAttachment.IsAttached()` 且物品是厨师子节点、快照物品实体与主机携带物一致（`Throw` 还要求 `msg.EntityID` 即该物品），全部满足才按精确位姿摆放物品，否则**整体不借用**按原版处理。原版 `OnChefEvent` 返回后还原角色主机值；物品只在 `transform.parent` 仍是借用前父节点时还原 `localPosition/localRotation` 与容器，已投出/放下的物品留在事件位姿交给原版物理，**不写/不继承任何物品速度**。CSV `event_pose`（`matched=event|none;applied=1|0;item=exact|none|na;lag_ms=...`，`Place` 记 `na`）与 `event_result`（`action=...;held=1|0`，`held=1` 表示原版侧未生效）。不改判定规则、不改分数与工序。
 - **看门狗兜底**：仅当跟随后的残差 > `漂移硬上限`（默认 1.5m）持续 ≥ `漂移超限时长`（默认 3s）才撤销干预并 `Ack(Ready=false)`；撤销后 2 秒内忽略在途 coord。
 - **按需模式（`常开模式=false`）**：沿用 v0.1.8——平时按原版运行，客机只读观察原版 `RunCorrection` 实际纠正量（`单次纠偏阈值` / `触发窗口` / `触发次数`）达到条件才临时介入，稳定后交还并冷却；触发/交还/冷却参数保持原语义；HUD/effect 判定与常驻模式共用，只在本帧未交还（确实跳过原版纠正）时计入。
-- **协议 v5**：`ProtocolVersion=5`，在报文 `IsEvent` 后增加 1 bit `EffectActive`（所有消息写读，仅 coord 使用）；`OpcodeEventItem=7` 复用原布局。**与 ≤v0.1.8 不互通**，异版本包直接丢弃并限流记一次 `version_dropped`；**主机与所有客机必须统一 v0.2.0**。
+- **协议 v5**：`ProtocolVersion=5`，在报文 `IsEvent` 后增加 1 bit `EffectActive`（所有消息写读，仅 coord 使用）；`OpcodeEventItem=7` 复用原布局（v0.2.1 起 `Seq`=配对事件 coord 的 Seq、`Velocity` 恒 0）。**与 ≤v0.1.8 不互通**，异版本包直接丢弃并限流记一次 `version_dropped`；**主机与所有客机必须统一 v0.2.1**（报文与 v0.2.0 互通，但事件物品语义需两端 v0.2.1）。
 
 ## 诊断 CSV（v0.2.0）
 
@@ -118,6 +118,6 @@ BitStream（`BitStreamWriter` / `BitStreamReader`）类型在 `Assembly-CSharp.d
 
 ## 当前阶段
 
-v0.2.0（协议 `ProtocolVersion=5`）：阶段 3 + **默认常驻客机权威**（握手后客机持续 30Hz 上报、跳过原版纠正；主机物理帧按 40ms/15m/s/1440°/s 平滑跟随并同步 velocity/angularVelocity；强制位移/看门狗/熔断/断链才退出，窗口结束自动重入）+ **实际效果 HUD**（客机估算 `gap×num6 ≥ 效果阈值 0.05m` 保持 2s 显示干预中；主机镜像客机效果位）+ **协议 v5**（`EffectActive` 位）+ **诊断 CSV v2**（单文件 10 列、会话行、只记有作用数据、整会话裁剪、旧文件就地升级）+ 事件姿态一次性消费/携带物品精确位姿/松手速度继承 + 强制位移回退 + 三态徽标 + 中文配置页（7 段）；按需模式保留为可选（`常开模式=false`）。
-**协议 v5，与 ≤v0.1.8 不互通；主机与所有客机必须统一到 v0.2.0。**
-**全部运行时行为待私人联机实测**（无第二设备；常驻模式曲线与跟随速度同步观感、效果阈值/保持时间下 HUD 切换与 `effect_start/end`、`residual` 门控、强制位移/撤销后重入、CSV 会话行/裁剪/旧文件升级、按需模式回归均需实测确认）。
+v0.2.1（协议仍 `ProtocolVersion=5`，报文布局不变）：阶段 3 + 在 v0.2.0（**默认常驻客机权威**：握手后客机持续 30Hz 上报、跳过原版纠正；主机物理帧 40ms/15m/s/1440°/s 平滑跟随并同步 velocity/angularVelocity；**实际效果 HUD** 与 `effect_start/end`；**诊断 CSV v2**；强制位移回退 + 三态徽标 + 中文配置页 7 段；按需模式保留为可选）基础上，**事件物品逻辑对齐参照路线**：删除松手速度继承（客户端不采速度、主机不写物品速度）；物品位姿只在 `Throw`/`Take` 应用且客户端必须物品挂在手下才附带、主机必须物品仍挂在手上且实体匹配（`Place` 只借角色姿态）；物品包用事件 coord 的 `Seq` 绑定同一次事件；事件后仅父节点未变的物品还原 `local` 位姿。另新增 `ClientPlayerAttachmentCarrier.TakeItem` 前缀同帧兜底抓取。
+**协议 v5，与 ≤v0.1.8 不互通；主机与所有客机必须统一到 v0.2.1**（与 v0.2.0 报文互通但不建议混装）。
+**全部运行时行为待私人联机实测**（无第二设备；连丢连续投掷/放置、走动中松手落点、`event_pose` 的 `item=exact|none|na` 分布、常驻模式曲线与跟随速度同步观感、效果阈值/保持时间下 HUD 切换与 `effect_start/end`、`residual` 门控、强制位移/撤销后重入、CSV 会话行/裁剪/旧文件升级、按需模式回归均需实测确认）。
