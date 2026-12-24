@@ -72,6 +72,11 @@ namespace SyncPatchOC2
             if (_config.DiagnosticsEnabled.Value)
             {
                 _role.RefreshThrottled();
+                if (_config.CsvEnabled.Value && (_role.LastRole == "host" || _role.LastRole == "client"))
+                {
+                    // v0.2.0：每次启动/进入多人写一行 session_start（角色 + 本地实体 + 关键参数快照）
+                    _csv.EnsureSessionStarted(_role.LastRole, PatchRuntime.LocalEntityId);
+                }
             }
 
             bool enabled = _config.PatchEnabled.Value;

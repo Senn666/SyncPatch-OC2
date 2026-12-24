@@ -84,6 +84,24 @@ namespace SyncPatchOC2.Patch
             get { return s_Hub != null && s_Hub.HasInterveningClient; }
         }
 
+        /// <summary>v0.2.0 客机当前是否“实际效果”生效（供 UI 徽标/诊断读取）。</summary>
+        public static bool IsClientEffectActive
+        {
+            get { return s_Hub != null && s_Hub.IsClientEffectActive; }
+        }
+
+        /// <summary>v0.2.0 主机侧是否至少一个客机处于“干预中”效果状态（供 UI 徽标读取）。</summary>
+        public static bool IsServerEffectActive
+        {
+            get { return s_Hub != null && s_Hub.IsServerEffectActive; }
+        }
+
+        /// <summary>本机实体 ID（0 表示尚未分配；供会话头/诊断使用）。</summary>
+        public static uint LocalEntityId
+        {
+            get { return s_Hub == null ? 0u : s_Hub.LocalEntityId; }
+        }
+
         /// <summary>客机是否已完成与主机的握手/心跳链路（ack 有效）。</summary>
         public static bool IsClientLinked
         {
@@ -260,10 +278,10 @@ namespace SyncPatchOC2.Patch
 
         /// <summary>
         /// RunCorrection prefix：
-        /// - 干预期且实体匹配本地厨师：跳过原版纠正；同时用「主机最近下发位置与本地位置之差」作交还观察
-        ///   （该差值含单向延迟，实际只有站定时才稳定 ≤ 交还阈值）。
+        /// - 干预期且实体匹配本地厨师：跳过原版纠正；同时用「主机最近下发位置与本地位置之差」做
+        ///   v0.2.0 实际效果估算（gap×num6 达标记效果），按需档另做交还观察。
         /// - 其余（非干预期 / 非本地厨师）：放行原版，并在调用前快照位置/速度，供 Postfix 量出
-        ///   **原版这一次实际施加的纠正量**（用于按需触发；不再用陈旧服务端快照的原始距离，那是延迟而非回弹）。
+        ///   **原版这一次实际施加的纠正量**（按需触发 / vanilla_corr 诊断）。
         /// </summary>
         public static bool ShouldRunCorrection(ClientChefSynchroniser instance)
         {
@@ -491,7 +509,7 @@ namespace SyncPatchOC2.Patch
                 {
                     if (s_Csv != null)
                     {
-                        s_Csv.Append("host", msg.ChefEntityID, "event_pose", 0f, 0, 0f,
+                        s_Csv.Append("host", msg.ChefEntityID, "event_pose", -1f, -1, -1f,
                             "action=" + action + ";matched=none;applied=0;item=na;vel=0;lag_ms=-1");
                     }
                     return;
@@ -534,7 +552,7 @@ namespace SyncPatchOC2.Patch
                     return;
                 }
                 float lagMs = Mathf.Max(0f, (Time.unscaledTime - pose.ReceivedAt) * 1000f);
-                s_Csv.Append("host", msg.ChefEntityID, "event_pose", 0f, pose.Seq, 0f,
+                s_Csv.Append("host", msg.ChefEntityID, "event_pose", -1f, pose.Seq, -1f,
                     "action=" + action +
                     ";matched=event" +
                     ";applied=" + (applied ? "1" : "0") +
@@ -591,7 +609,7 @@ namespace SyncPatchOC2.Patch
                     return;
                 }
                 bool held = HostAuthority.IsCarryingAnyItem(s_EventDiagChefId);
-                s_Csv.Append("host", s_EventDiagChefId, "event_result", 0f, 0, 0f,
+                s_Csv.Append("host", s_EventDiagChefId, "event_result", -1f, -1, -1f,
                     "action=" + s_EventDiagAction + ";held=" + (held ? "1" : "0"));
             }
             catch (Exception ex)

@@ -213,7 +213,7 @@ namespace SyncPatchOC2.Diagnostics
             }
             s_Pending.Remove(key);
             float totalMs = Mathf.Max(0f, (Time.unscaledTime - p.StartedAt) * 1000f);
-            s_Csv.Append("client", entityId, "probe_client", 0f, p.Seq, 0f,
+            s_Csv.Append("client", entityId, "probe_client", -1f, p.Seq, -1f,
                 "action=" + action + ";total_ms=" + totalMs.ToString("F1", CultureInfo.InvariantCulture) +
                 ";result=" + result);
             return true;
@@ -278,7 +278,7 @@ namespace SyncPatchOC2.Diagnostics
                 }
                 float procMs = Mathf.Max(0f, (Time.unscaledTime - hp.StartedAt) * 1000f);
                 s_HostSeq++;
-                s_Csv.Append("host", hp.EntityId, "probe_host", 0f, s_HostSeq, 0f,
+                s_Csv.Append("host", hp.EntityId, "probe_host", -1f, s_HostSeq, -1f,
                     "action=" + hp.Action + ";proc_ms=" + procMs.ToString("F1", CultureInfo.InvariantCulture));
             }
             catch (Exception ex)
@@ -329,7 +329,7 @@ namespace SyncPatchOC2.Diagnostics
                             Pending p = s_Pending[key];
                             s_Pending.Remove(key);
                             float ageMs = Mathf.Max(0f, (now - p.StartedAt) * 1000f);
-                            s_Csv.Append("client", p.EntityId, "probe_client", 0f, p.Seq, 0f,
+                            s_Csv.Append("client", p.EntityId, "probe_client", -1f, p.Seq, -1f,
                                 "action=" + p.Action + ";result=timeout;age_ms=" +
                                 ageMs.ToString("F1", CultureInfo.InvariantCulture));
                         }

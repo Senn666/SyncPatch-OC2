@@ -8,9 +8,9 @@ namespace SyncPatchOC2.UI
 {
     /// <summary>
     /// 状态徽标（IMGUI）：左下角小字，SyncPatch 白色前缀 + 状态词分色。
-    /// v0.1.3 三态：未开启（黄，补丁关）/ 监测中（青蓝，已启用且正常待命/按需监测）/
-    /// 干预中（绿，本机或至少一个客机正在干预）。
-    /// 开关开但通道未就绪 / 握手未建立 / 熔断：文字保持所属态、颜色变红（已退回原版降级）。
+    /// v0.2.0 四态语义：未开启（黄，补丁关）/ 监测中（青蓝，已启用但当前无实际效果）/
+    /// 干预中（绿，客机估算原版纠偏被挡 ≥ 效果阈值并保持 2s，或主机收到至少一个客机效果位并保持 2s）。
+    /// 开关开但通道未就绪 / 握手未建立 / 熔断：文字保持“监测中”、颜色变红（已退回原版降级）。
     /// 始终显示；AlwaysShow=false 时状态变化后显示数秒再隐藏。
     /// 只读，不改游戏行为；字号/透明度/偏移/显示模式全部配置化。
     /// </summary>
@@ -105,7 +105,8 @@ namespace SyncPatchOC2.UI
             {
                 if (role == "Server")
                 {
-                    intervening = PatchRuntime.IsServerIntervening;
+                    // v0.2.0：主机仅在收到客机“干预中”效果位（并保持 2s）时显示干预中
+                    intervening = PatchRuntime.IsServerEffectActive;
                 }
                 else if (role == "Client")
                 {
@@ -116,7 +117,8 @@ namespace SyncPatchOC2.UI
                     }
                     else
                     {
-                        intervening = PatchRuntime.IsClientIntervening;
+                        // v0.2.0：客机按实际效果（估算原版纠偏被挡 ≥ 阈值并保持）显示，不看干预期状态位
+                        intervening = PatchRuntime.IsClientEffectActive;
                     }
                 }
                 else

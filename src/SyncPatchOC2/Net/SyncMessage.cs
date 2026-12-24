@@ -5,11 +5,12 @@ using UnityEngine;
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// Example 通道 payload（A1 定案）：opcode 区分 hello / ack / coord / converged(停用) / heartbeat / echo。
-    /// 报文布局保持 v3 不变，但语义在 v4 变更，因此 ProtocolVersion=4（旧版包直接丢弃并在日志限流提示）：
-    /// - 主机不再硬对齐 coord，coord 只用于姿态缓存/偏差诊断/看门狗；
-    /// - Ack.Ready=false 表示主机看门狗撤销干预，客机收到后立刻恢复原版纠正；
-    /// - Heartbeat 的 EchoTime 字段复用为客机上报的最近 RTT（秒，仅供主机看门狗静置判据参考）。
+    /// Example 通道 payload（A1 定案）：opcode 区分 hello / ack / coord / converged(停用) / heartbeat / echo / eventitem。
+    /// 报文布局自 v5 起在末尾增加 1 bit `EffectActive`（客机当前“干预中”效果状态，供主机 HUD 与诊断镜像）；
+    /// ProtocolVersion=5（旧版 v4 包直接丢弃并在日志限流提示，v0.2.0 与 ≤v0.1.8 不互通）：
+    /// - 默认常驻客机权威：握手后客机持续上报 coord（位置/朝向），主机平滑跟随并同步速度；
+    /// - Ack.Ready=false 表示主机看门狗/强制位移撤销干预，客机收到后立刻恢复原版纠正；
+    /// - Heartbeat 的 EchoTime 字段复为客机上报的最近 RTT（秒，仅供主机看门狗诊断参考）。
     /// </summary>
     internal sealed class SyncMessage : Serialisable
     {
@@ -21,7 +22,7 @@ namespace SyncPatchOC2.Net
         public const byte OpcodeEcho = 6;
         public const byte OpcodeEventItem = 7; // v0.1.6：投掷/放置事件瞬间的物品实体位姿（复用同一报文布局，旧版按未知 opcode 忽略）
 
-        public const ushort ProtocolVersion = 4;
+        public const ushort ProtocolVersion = 5;
 
         public byte Opcode;
         public ushort Version;
@@ -33,6 +34,8 @@ namespace SyncPatchOC2.Net
         public float ClientTimeStamp;
         public bool Ready;
         public bool IsEvent;
+        /// <summary>v5：客机当前是否处于“干预中”效果状态（含其 2s 保持），仅 coord 有意义。</summary>
+        public bool EffectActive;
 
         // B2-1 诊断字段
         public uint Seq;
@@ -60,6 +63,7 @@ namespace SyncPatchOC2.Net
             writer.Write(Forward.y);
             writer.Write(Forward.z);
             writer.Write(IsEvent);
+            writer.Write(EffectActive);
         }
 
         public bool Deserialise(BitStreamReader reader)
@@ -77,6 +81,7 @@ namespace SyncPatchOC2.Net
             LastSeq = reader.ReadUInt32(32);
             Forward = new Vector3(reader.ReadFloat32(), reader.ReadFloat32(), reader.ReadFloat32());
             IsEvent = reader.ReadBit();
+            EffectActive = reader.ReadBit();
             return true;
         }
 
@@ -100,7 +105,7 @@ namespace SyncPatchOC2.Net
 
         public static SyncMessage Coord(uint entityId, Vector3 position, Vector3 velocity,
                                         Vector3 forward, float networkTime, float clientTimeStamp,
-                                        uint seq, bool isEvent)
+                                        uint seq, bool isEvent, bool effectActive)
         {
             return new SyncMessage
             {
@@ -114,7 +119,8 @@ namespace SyncPatchOC2.Net
                 ClientTimeStamp = clientTimeStamp,
                 Seq = seq,
                 EchoTime = networkTime,
-                IsEvent = isEvent
+                IsEvent = isEvent,
+                EffectActive = effectActive
             };
         }
 
@@ -133,7 +139,7 @@ namespace SyncPatchOC2.Net
         /// <summary>
         /// v0.1.6 事件物品位姿：复用既有布局（不改 wire format）——
         /// EntityId=厨师实体，LastSeq=物品实体，Position=物品世界位置，Velocity=物品刚体速度，
-        /// Forward=物品水平朝向，Seq=事件物品包独立序号。旧版收到未知 opcode 直接忽略，仍按 v4 兼容。
+        /// Forward=物品水平朝向，Seq=事件物品包独立序号；v0.2.0 起随协议 v5 一同增加末尾 1 bit（恒 false）。
         /// </summary>
         public static SyncMessage EventItem(uint chefEntityId, uint itemEntityId, Vector3 position, Vector3 velocity,
                                             Vector3 forward, float time, uint seq)

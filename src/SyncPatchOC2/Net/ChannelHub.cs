@@ -14,25 +14,20 @@ using UnityEngine;
 namespace SyncPatchOC2.Net
 {
     /// <summary>
-    /// Example 通道收发中枢（v0.1.3 按需介入，协议 v4）：
+    /// Example 通道收发中枢（v0.2.0 默认常驻客机权威，协议 v5；按需/常开双模仍可配）：
     /// - payload 注册（Example 未被本体占用）、双向 hello/ack 握手与心跳保活
-    /// - 静默监测：客机只挂只读钩子观察 RunCorrection 的**实际纠正量**（v0.1.8 起改用原版本次调用真实施加的
-    ///   位移/速度脉冲换算；旧版用服务端陈旧快照的原始距离，含单向延迟，会把正常走路误判为回弹），平时不发 coord、主机不硬对齐
-    /// - 按需触发：客机在滑动窗口内累计足够**真实**纠正后开始干预；常开模式握手后直接保持干预
-    /// - 干预期：客机跳过原版纠正并按 Coord.SendHz 上报位置+朝向；主机缓存姿态并在物理帧后置
-    ///   以有界平滑跟随（半衰期/限速，MovePosition/MoveRotation，不改 velocity；目标 0.5s 过期交还原版）
-    /// - v0.1.6：主机跟随期间临时插值 + 转向角速度上限；事件坐标独立缓存避免被普通包覆盖；
-    ///   投掷/放置另发事件物品实体位姿（OpcodeEventItem）；主客机检测强制位移（重生/大跳变/失活）
-    ///   后撤销干预并暂交还原版（Ack.Ready=false + 抑制窗口）
-    /// - v0.1.7：撤回合成移动轴追走（避免污染原版 Input 通道的主机侧按钮/朝向/轴状态）；
-    ///   事件姿态一次性消费且仅在该客机干预期借用（不再用陈旧姿态处理事件）；
-    ///   免费放下（Take）也补发事件姿态与物品位姿，供主机侧继承客机水平速度
-    /// - v0.1.8：按需触发的度量改为“原版这次实际纠正了多少”（prefix 快照→postfix 量位移/速度脉冲）；
-    ///   另以 ≤1Hz 写 `vanilla_corr` 采样供校准阈值与关/开对照
-    /// - 事件姿态借用：临时搬运角色并同步携带物品本体与物理容器，返回时按仍携带与否还原或保留
-    /// - 客机自主交还：主机下发位置与本机位置之差连续稳定 ≤ 阈值（实际仅在站定后满足）→ 停发 coord、恢复原版纠正
-    /// - 主机看门狗：跟随后的残差持续超硬上限 → 撤销干预（Ack.Ready=false 通知客机恢复原版）
-    /// - 心跳超时、换关实体变化、异常熔断、异版本包限流记录、CSV 诊断
+    /// - 静默监测（按需档）：客机只读钩子观察原版 RunCorrection 实际纠正量，平时不发 coord、主机不硬对齐
+    /// - 默认常驻（v0.2.0）：握手后客机即进入干预期并 30Hz 持续上报姿态；取消“稳定交还—冷却”循环，
+    ///   仅在强制位移/熔断/关开关/断连时退出，强制位移抑制窗口（默认 2s）结束后自动重新介入
+    /// - 实际效果：干预期用 GetServerGap×num6 估算原版本帧会施加的纠正量，≥阈值（默认 0.05m）算一次效果，
+    ///   即时生效并保持默认 2s；状态随 coord 末尾 1 bit（协议 v5）上报，主机镜像并自行保持，驱动 HUD/CSV
+    /// - 主机跟随：按物理帧指数趋近（默认 40ms 半衰期、15m/s、1440°/s 上限）用 MovePosition/MoveRotation，
+    ///   并把 rigidbody.velocity/angularVelocity 同步为实际推进速度，保持速度连续（物品推挤/松手继承用）
+    /// - 事件姿态借用：Place/Throw/Take 瞬间补发姿态与 OpcodeEventItem 物品位姿+速度，主机临时借用角色、
+    ///   携带物品与物理容器，返回后还原仍携带的；已投出/放下的物品留在事件位姿并继承速度
+    /// - 强制位移回退（v0.1.6）：重生/kinematic/控件失活/异常跳变 → 主机撤销并 Ack(Ready=false)，客机抑制
+    /// - 主机看门狗（v0.1.4）：跟随残差持续超硬上限（默认 1.5m/3s）撤销干预兜底
+    /// - 心跳超时、换关实体变化、异常熔断、异版本包限流记录、CSV 诊断（v0.2.0 新表结构）
     /// 只走游戏既有通道，不发起任何外部连接。
     /// </summary>
     internal sealed class ChannelHub
@@ -65,6 +60,14 @@ namespace SyncPatchOC2.Net
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
         private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _hardResidualSince =
             new Dictionary<IOnlineMultiplayerSessionUserId, float>();
+        // v0.2.0 主机侧效果镜像：客机上报 EffectActive=1 的时刻 / 最近收到 coord 的时刻
+        private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _clientEffectAt =
+            new Dictionary<IOnlineMultiplayerSessionUserId, float>();
+        private readonly Dictionary<IOnlineMultiplayerSessionUserId, float> _clientCoordAt =
+            new Dictionary<IOnlineMultiplayerSessionUserId, float>();
+        private bool _hostEffectActive;
+        private float _hostEffectStartAt;
+        private IOnlineMultiplayerSessionUserId _hostEffectUser;
 
         // 主机侧：实体 -> 最近一次上报姿态（仅在干预期收到 coord 时缓存）
         private readonly Dictionary<uint, RemotePose> _remotePoses = new Dictionary<uint, RemotePose>();
@@ -130,6 +133,12 @@ namespace SyncPatchOC2.Net
         private float _lastLocalPosTime;
         private float _forcedMoveSuppressUntil;
 
+        // v0.2.0 客机侧实际效果状态：估计原版会施加的纠正量 ≥ 阈值即达标，并保持 EffectHoldSeconds
+        private bool _effectActive;
+        private float _lastEffectAt = -999f;
+        private float _effectEpisodeStart;
+        private float _effectPeakMeters;
+
         private readonly OrderedMessageReceivedCallback _serverCallback;
         private readonly OrderedMessageReceivedCallback _clientCallback;
 
@@ -145,11 +154,13 @@ namespace SyncPatchOC2.Net
         private const float EventItemMaxAgeSeconds = 1f;         // 事件物品快照有效期（秒）
         private const float ForcedJumpSpeedFloor = 15f;          // 位置跳变判定附加速率下限（米/秒），防丢包后误判
         private const float VanillaCorrCsvIntervalSeconds = 1f;  // vanilla_corr 采样窗口（≤1Hz 写一行）
-        private const float VanillaCorrCsvMinMeters = 0.05f;     // 窗口内最大原版纠正量低于此值不写行
+        private const float HostEffectPacketFreshSeconds = 0.5f; // 主机镜像效果位：超过该时长无 coord 视为该客机状态作废
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool IsClientIntervening { get { return _intervening; } }
+        public bool IsClientEffectActive { get { return _effectActive; } }
         public bool HasInterveningClient { get { return _interveningUsers.Count > 0; } }
+        public bool IsServerEffectActive { get { return _hostEffectActive; } }
         public float LastRtt { get { return _lastRtt; } }
         public uint LocalEntityId { get { return _localEntityId; } }
 
@@ -184,7 +195,6 @@ namespace SyncPatchOC2.Net
                 SerialisationRegistry<MessageType>.RegisterMessageType(MessageType.Example, s_Payload);
                 _payloadRegistered = true;
                 _log.Info("Example 通道：payload 注册完成（v" + SyncMessage.ProtocolVersion + "）");
-                _csv.Append(_role.LastRole, 0, "payload_registered", 0f, 0, 0f, "v" + SyncMessage.ProtocolVersion);
             }
             catch (Exception ex)
             {
@@ -247,6 +257,7 @@ namespace SyncPatchOC2.Net
                 SweepReadyUsers(now);
                 SweepHostForcedMoves(now);
                 SweepInterveningUsers(now);
+                UpdateHostEffectState(now, null, null);
             }
             if (_role.IsClient)
             {
@@ -281,13 +292,13 @@ namespace SyncPatchOC2.Net
                 if (_interveningUsers.Contains(user))
                 {
                     uint entity = EntityOfUser(user);
-                    _csv.Append("host", entity, "intervene_end", 0f, 0, 0f,
+                    _csv.Append("host", entity == 0 ? -1 : (long)entity, "intervene_end", -1f, -1, -1f,
                         "reason=timeout;user=" + SafeName(user));
                 }
                 _readyUsers.Remove(user);
                 ClearHostUserState(user, true);
                 _log.Info("[host] 心跳超时，移除就绪用户 " + SafeName(user));
-                _csv.Append("host", 0, "heartbeat_timeout", 0f, 0, 0f, SafeName(user));
+                _csv.Append("host", -1, "heartbeat_timeout", -1f, -1, -1f, SafeName(user));
             }
         }
 
@@ -299,6 +310,8 @@ namespace SyncPatchOC2.Net
             _revokedUntil.Remove(user);
             _hardResidualSince.Remove(user);
             _reportedRttByUser.Remove(user);
+            _clientEffectAt.Remove(user);
+            _clientCoordAt.Remove(user);
             uint entity;
             if (_entityByUser.TryGetValue(user, out entity))
             {
@@ -432,6 +445,8 @@ namespace SyncPatchOC2.Net
                 _interveningUsers.Remove(user);
                 _lastInterveneCoord.Remove(user);
                 _hardResidualSince.Remove(user);
+                _clientEffectAt.Remove(user);
+                _clientCoordAt.Remove(user);
                 if (entity != 0)
                 {
                     _remotePoses.Remove(entity);
@@ -441,7 +456,7 @@ namespace SyncPatchOC2.Net
                 }
                 _entityByUser.Remove(user);
                 _log.Info("[host] 客机停止上报，退出干预状态 " + SafeName(user));
-                _csv.Append("host", entity, "intervene_end", 0f, 0, 0f,
+                _csv.Append("host", entity == 0 ? -1 : (long)entity, "intervene_end", -1f, -1, -1f,
                     "reason=idle;user=" + SafeName(user));
             }
         }
@@ -458,7 +473,8 @@ namespace SyncPatchOC2.Net
                     ExitClientIntervention("timeout", "reason=timeout");
                 }
                 _log.Warn("[client] 主机心跳超时，握手/干预失效，恢复原版纠正");
-                _csv.Append("client", _localEntityId, "ack_timeout", 0f, _coordSeq, _lastRtt, "restore vanilla");
+                _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "ack_timeout", -1f,
+                    _coordSeq, _lastRtt, "reason=heartbeat_timeout");
                 _serverAcked = false;
                 _intervening = false;
                 _handoverStableSince = -1f;
@@ -479,6 +495,7 @@ namespace SyncPatchOC2.Net
             {
                 return;
             }
+            UpdateClientEffectState(now);
 
             float interval = Mathf.Max(0.1f, _config.HandshakeIntervalSeconds.Value);
             if (now - _lastHelloTime >= interval)
@@ -576,7 +593,8 @@ namespace SyncPatchOC2.Net
             if (_intervening)
             {
                 _log.Warn("[client] 强制位移，退出干预并交还原版 trigger=" + trigger);
-                _csv.Append("client", _localEntityId, "forced_move", 0f, _coordSeq, _lastRtt, detail);
+                _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "forced_move", -1f,
+                    _coordSeq, _lastRtt, detail);
                 ExitClientIntervention("forced_move", detail);
             }
             else
@@ -587,7 +605,7 @@ namespace SyncPatchOC2.Net
 
         private void SendCoord(Client client, float now)
         {
-            float hz = Mathf.Clamp(_config.CoordSendHz.Value, 2f, 30f);
+            float hz = Mathf.Clamp(_config.CoordSendHz.Value, 2f, 60f);
             float interval = 1f / hz;
             if (now - _lastCoordTime < interval)
             {
@@ -613,9 +631,9 @@ namespace SyncPatchOC2.Net
             float sentAt = now;
             client.SendMessageToServer(
                 MessageType.Example,
-                SyncMessage.Coord(_localEntityId, pos, vel, forward, sentAt, sentAt, _coordSeq, isEvent), true);
+                SyncMessage.Coord(_localEntityId, pos, vel, forward, sentAt, sentAt, _coordSeq, isEvent, _effectActive), true);
             _log.Debug("-> coord entity=" + _localEntityId + " seq=" + _coordSeq +
-                       " event=" + isEvent + " pos=" + pos);
+                       " event=" + isEvent + " effect=" + _effectActive + " pos=" + pos);
         }
 
         /// <summary>
@@ -833,10 +851,12 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 客机：RunCorrection prefix 的干预期入口（跳过原版前的收敛观察）。
-        /// rawDistance = 主机最近下发位置与本机当前位置之差（含单向延迟 + 服务端更新间隔）。
-        /// 仅用于交还判定：连续 交还稳定时长 ≤ 交还阈值 且已满最短介入 → 交还并恢复原版纠正。
-        /// （该差值在移动中受延迟影响天然 > 阈值，因此实际只在站定后交还；见 v0.1.8 说明。）
+        /// 客机：RunCorrection prefix 的干预期入口（跳过原版前的观察）。
+        /// rawDistance = 主机最近下发位置与本机当前位置之差（GetServerGap）。
+        /// v0.2.0：
+        /// - 实际效果估算：rawDistance × num6（num6 = Lerp(1,2,(gap-1.25)/1.25)，对应原版弹簧增量
+        ///   CorrectionForce×num6×delta 的每帧等效纠正量）≥ 效果阈值 → 记一次达标并保持 EffectHoldSeconds；
+        /// - 常驻档不做交还（直接返回）；仅按需档（常开模式=false）继续沿用交还判定。
         /// </summary>
         public void ObserveClientIntervention(uint entityId, float rawDistance)
         {
@@ -857,12 +877,21 @@ namespace SyncPatchOC2.Net
                 return;
             }
             float now = Time.unscaledTime;
+            UpdateClientEffectState(now);
             if (now < _forcedMoveSuppressUntil)
             {
                 return;
             }
+
+            // v0.2.0 实际效果：用当前主机下发差估算“原版这一帧本会施加的纠正量”
+            float gap = Mathf.Max(0f, rawDistance);
+            float num6 = Mathf.Lerp(1f, 2f, (gap - 1.25f) / 1.25f);
+            float estimate = gap * num6;
+
             if (_config.AlwaysOnMode.Value)
             {
+                // 常驻档本帧必定跳过原版纠正 → 直接按估算记效果
+                MarkClientEffect(estimate, now);
                 return;
             }
             float handoverThreshold = Mathf.Max(0.01f, _config.HandoverMaxCorrectionMeters.Value);
@@ -886,13 +915,17 @@ namespace SyncPatchOC2.Net
             {
                 _handoverStableSince = -1f;
             }
+            if (_intervening)
+            {
+                // 按需档：本帧未交还才会真正跳过原版纠正，此时才算一次效果
+                MarkClientEffect(estimate, now);
+            }
         }
 
         /// <summary>
         /// 客机：RunCorrection postfix 的原版实际纠正量观察（非干预期，用于按需触发）。
-        /// v0.1.8：correctionMeters = 原版本次调用实际施加的纠正量（瞬移位移 或 弹簧速度增量/CorrectionForce），
-        /// 不再使用原始服务端快照距离（那含单向延迟×速度，正常走路也会超阈值）。
-        /// 另以 ≤1Hz 把窗口内最大纠正量写入 CSV `vanilla_corr`，供校准阈值/A-B 实测。
+        /// v0.1.8：correctionMeters = 原版本次调用实际施加的纠正量（瞬移位移 或 弹簧速度增量/CorrectionForce）。
+        /// v0.2.0：写入门槛改用 `效果阈值（米）`（与 HUD effect 同配置）；另以 ≤1Hz 写 `vanilla_corr`。
         /// </summary>
         public void ObserveClientVanillaCorrection(uint entityId, float correctionMeters, float posJumpMeters, float velocityDelta)
         {
@@ -919,9 +952,10 @@ namespace SyncPatchOC2.Net
             }
             if (now - _lastVanillaCorrCsvTime >= VanillaCorrCsvIntervalSeconds)
             {
-                if (_vanillaCorrMax >= VanillaCorrCsvMinMeters)
+                if (_vanillaCorrMax >= EffectThresholdMeters())
                 {
-                    _csv.Append("client", entityId, "vanilla_corr", _vanillaCorrMax, _coordSeq, _lastRtt,
+                    _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "vanilla_corr",
+                        _vanillaCorrMax, _coordSeq, _lastRtt,
                         "jump=" + _vanillaCorrMaxJump.ToString("F3", CultureInfo.InvariantCulture) +
                         ";dv=" + _vanillaCorrMaxDv.ToString("F2", CultureInfo.InvariantCulture) +
                         ";window_s=" + (now - _lastVanillaCorrCsvTime).ToString("F1", CultureInfo.InvariantCulture));
@@ -985,8 +1019,13 @@ namespace SyncPatchOC2.Net
             _vanillaCorrMaxJump = 0f;
             _vanillaCorrMaxDv = 0f;
             _lastVanillaCorrCsvTime = now;
+            _effectActive = false;
+            _lastEffectAt = -999f;
+            _effectEpisodeStart = 0f;
+            _effectPeakMeters = 0f;
             _log.Info("[client] 干预开始 reason=" + reason);
-            _csv.Append("client", _localEntityId, "intervene_start", 0f, _coordSeq, _lastRtt, detail);
+            _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "intervene_start", -1f,
+                _coordSeq, _lastRtt, detail);
         }
 
         private void ExitClientIntervention(string reason, string detail)
@@ -995,18 +1034,171 @@ namespace SyncPatchOC2.Net
             {
                 return;
             }
+            float now = Time.unscaledTime;
+            EndClientEffect(reason, now);
             _intervening = false;
             _handoverStableSince = -1f;
             _triggerTimes.Clear();
-            _cooldownUntil = Time.unscaledTime + Mathf.Max(0f, _config.InterventionCooldownSeconds.Value);
+            // v0.2.0：常驻档退出后（强制位移抑制窗口结束/主机撤销）尽快自动重新介入，不再叠加 5s 冷却；
+            // 按需档仍沿用触发冷却。
+            _cooldownUntil = _config.AlwaysOnMode.Value
+                ? 0f
+                : now + Mathf.Max(0f, _config.InterventionCooldownSeconds.Value);
             _log.Info("[client] 干预结束 reason=" + reason);
-            _csv.Append("client", _localEntityId, "intervene_end", 0f, _coordSeq, _lastRtt, detail);
+            _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "intervene_end", -1f,
+                _coordSeq, _lastRtt, detail);
+        }
+
+        // ===== v0.2.0 实际效果状态（客机估算 + 主机镜像；驱动 HUD 与 effect_start/end） =====
+
+        private float EffectThresholdMeters()
+        {
+            return Mathf.Clamp(_config.EffectThresholdMeters.Value, 0.01f, 0.5f);
+        }
+
+        private float EffectHoldSeconds()
+        {
+            return Mathf.Clamp(_config.EffectHoldSeconds.Value, 0.5f, 5f);
+        }
+
+        private static string Fmt3(float v)
+        {
+            return v.ToString("F3", CultureInfo.InvariantCulture);
+        }
+
+        private static string Fmt1(float v)
+        {
+            return v.ToString("F1", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>客机：效果保持到期回落（每帧调用；不达标自然超时）。</summary>
+        private void UpdateClientEffectState(float now)
+        {
+            if (!_effectActive)
+            {
+                return;
+            }
+            if (!_intervening || now - _lastEffectAt > EffectHoldSeconds())
+            {
+                EndClientEffect("hold_elapsed", now);
+            }
+        }
+
+        /// <summary>客机：本次估算的原版本帧纠正量达到阈值 → 即时生效并刷新保持时间。</summary>
+        private void MarkClientEffect(float estimateMeters, float now)
+        {
+            if (_config == null || _role == null || !_role.IsClient)
+            {
+                return;
+            }
+            float threshold = EffectThresholdMeters();
+            if (estimateMeters < threshold)
+            {
+                return;
+            }
+            float hold = EffectHoldSeconds();
+            _lastEffectAt = now;
+            if (!_effectActive)
+            {
+                _effectActive = true;
+                _effectEpisodeStart = now;
+                _effectPeakMeters = estimateMeters;
+                _log.Debug("[client] 实际效果开始 est=" + Fmt3(estimateMeters) + "m");
+                _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "effect_start",
+                    estimateMeters, _coordSeq, _lastRtt,
+                    "est_m=" + Fmt3(estimateMeters) + ";thr_m=" + Fmt3(threshold) + ";hold_s=" + Fmt1(hold));
+            }
+            else if (estimateMeters > _effectPeakMeters)
+            {
+                _effectPeakMeters = estimateMeters;
+            }
+        }
+
+        /// <summary>客机：效果状态结束（保持到期 / 退出干预 / 换实体），写 effect_end。</summary>
+        private void EndClientEffect(string reason, float now)
+        {
+            if (!_effectActive)
+            {
+                return;
+            }
+            _effectActive = false;
+            float threshold = EffectThresholdMeters();
+            float hold = EffectHoldSeconds();
+            float peak = _effectPeakMeters;
+            float dur = Mathf.Max(0f, now - _effectEpisodeStart);
+            _log.Debug("[client] 实际效果结束 reason=" + reason + " peak=" + Fmt3(peak) + "m dur=" + Fmt1(dur) + "s");
+            _csv.Append("client", _localEntityId == 0 ? -1 : (long)_localEntityId, "effect_end", peak,
+                _coordSeq, _lastRtt,
+                "est_m=" + Fmt3(peak) + ";thr_m=" + Fmt3(threshold) + ";hold_s=" + Fmt1(hold) +
+                ";dur_s=" + Fmt1(dur) + ";reason=" + reason);
+        }
+
+        /// <summary>
+        /// v0.2.0 主机：镜像“干预中”效果状态。任一已握手客机最近 0.5s 内有 coord、且最近一次
+        /// EffectActive=1 在 效果保持 时长内 → 主机处于效果态；状态切换时写 effect_start/effect_end。
+        /// 主机不重算估算值（协议 v5 只带状态位），故 est_m=-1。
+        /// </summary>
+        private void UpdateHostEffectState(float now, IOnlineMultiplayerSessionUserId sourceUser, SyncMessage sourceMsg)
+        {
+            if (_config == null || _role == null || !_role.IsServer)
+            {
+                return;
+            }
+            float hold = EffectHoldSeconds();
+            bool any = false;
+            IOnlineMultiplayerSessionUserId activeUser = null;
+            foreach (KeyValuePair<IOnlineMultiplayerSessionUserId, float> kv in _clientEffectAt)
+            {
+                if (!_readyUsers.ContainsKey(kv.Key))
+                {
+                    continue;
+                }
+                float lastCoord;
+                if (!_clientCoordAt.TryGetValue(kv.Key, out lastCoord) ||
+                    now - lastCoord > HostEffectPacketFreshSeconds ||
+                    now - kv.Value > hold)
+                {
+                    continue;
+                }
+                any = true;
+                activeUser = kv.Key;
+                break;
+            }
+            float threshold = EffectThresholdMeters();
+            if (any && !_hostEffectActive)
+            {
+                _hostEffectActive = true;
+                _hostEffectStartAt = now;
+                _hostEffectUser = activeUser;
+                bool haveSource = sourceUser != null && sourceMsg != null && ReferenceEquals(sourceUser, activeUser);
+                uint entity = haveSource ? sourceMsg.EntityId : EntityOfUser(activeUser);
+                _csv.Append("host", entity == 0 ? -1 : (long)entity, "effect_start", -1f,
+                    haveSource ? (long)sourceMsg.Seq : -1,
+                    haveSource ? ReportedRttOfUser(activeUser) : -1f,
+                    "src=peer;est_m=-1;thr_m=" + Fmt3(threshold) + ";hold_s=" + Fmt1(hold) +
+                    ";user=" + SafeName(activeUser));
+            }
+            else if (!any && _hostEffectActive)
+            {
+                IOnlineMultiplayerSessionUserId user = _hostEffectUser;
+                uint entity = user == null ? 0 : EntityOfUser(user);
+                float dur = Mathf.Max(0f, now - _hostEffectStartAt);
+                _csv.Append("host", entity == 0 ? -1 : (long)entity, "effect_end", -1f, -1, -1f,
+                    "src=peer;est_m=-1;thr_m=" + Fmt3(threshold) + ";hold_s=" + Fmt1(hold) +
+                    ";dur_s=" + Fmt1(dur) + ";reason=hold_elapsed;user=" + (user == null ? "na" : SafeName(user)));
+                _hostEffectActive = false;
+                _hostEffectUser = null;
+            }
         }
 
         /// <summary>换关/换房本地实体变化：只重置本机握手与干预状态。</summary>
         public void OnLocalEntityChanged(uint newId, uint oldId)
         {
             bool wasIntervening = _intervening;
+            if (_effectActive)
+            {
+                EndClientEffect("entity_changed", Time.unscaledTime);
+            }
             _localEntityId = newId;
             _serverAcked = false;
             _intervening = false;
@@ -1025,12 +1217,17 @@ namespace SyncPatchOC2.Net
             _lastVanillaCorrCsvTime = 0f;
             _lastLocalPosValid = false;
             _forcedMoveSuppressUntil = 0f;
+            _effectActive = false;
+            _lastEffectAt = -999f;
+            _effectPeakMeters = 0f;
             if (wasIntervening)
             {
-                _csv.Append("client", newId, "intervene_end", 0f, 0, 0f, "reason=entity_changed");
+                _csv.Append("client", newId == 0 ? -1 : (long)newId, "intervene_end", -1f, -1, -1f,
+                    "reason=entity_changed");
             }
             _log.Info("[client] 本地实体变更 " + oldId + " -> " + newId + "，重置本机握手状态");
-            _csv.Append("client", newId, "entity_changed", 0f, 0, 0f, "old=" + oldId);
+            _csv.Append("client", newId == 0 ? -1 : (long)newId, "entity_changed", -1f, -1, -1f,
+                "old=" + oldId);
         }
 
         public void SetLocalEntityId(uint entityId)
@@ -1128,8 +1325,8 @@ namespace SyncPatchOC2.Net
             }
             _lastDroppedVersion = v;
             _log.Warn("丢弃异版本包 v" + v + "（当前协议 v" + SyncMessage.ProtocolVersion +
-                      "）：请确保主机与所有已安装客机使用同一版本");
-            _csv.Append(role, 0, "version_dropped", 0f, 0, 0f, "peer=v" + v);
+                      "）：请确保主机与所有已安装客机使用同一版本（v0.2.0 起需两端均为 v0.2.0）");
+            _csv.Append(role, -1, "version_dropped", -1f, -1, -1f, "peer=v" + v);
         }
 
         private void HandleServerHello(IOnlineMultiplayerSessionUserId fromUser)
@@ -1140,7 +1337,6 @@ namespace SyncPatchOC2.Net
             }
             _readyUsers[fromUser] = Time.unscaledTime;
             _log.Info("[host] 收到 hello from " + SafeName(fromUser) + "，就绪用户数=" + _readyUsers.Count);
-            _csv.Append("host", 0, "hello", 0f, 0, 0f, SafeName(fromUser));
 
             // 客机重新握手（换关/换房/重连后本地实体变化都会重新发 hello）：
             // 清掉旧干预/撤销/看门狗状态，避免旧状态导致不接收后续 coord 或 HUD 假绿。
@@ -1150,7 +1346,6 @@ namespace SyncPatchOC2.Net
             if (hadActive || hadRevoked)
             {
                 _log.Info("[host] 客机重新握手，清除旧干预状态 " + SafeName(fromUser));
-                _csv.Append("host", 0, "rehandshake", 0f, 0, 0f, SafeName(fromUser));
             }
 
             Server server = _bridge.GetServer();
@@ -1203,7 +1398,8 @@ namespace SyncPatchOC2.Net
 
         /// <summary>
         /// 主机收到客机上报坐标：归属校验、缓存并更新平滑跟随目标、残差诊断（跟随之后测量）、漂移看门狗。
-        /// v0.1.5 干预期主机在物理帧后置有界平滑跟随客机上报位置/朝向，不改 velocity；目标过期即交还原版。
+        /// v0.2.0 干预期主机在物理帧后置平滑跟随客机上报位置/朝向（默认 40ms/15mps/1440dps），
+        /// 并同步 velocity/angularVelocity 为实际推进速度；目标过期即交还原版。
         /// </summary>
         private void HandleServerCoord(IOnlineMultiplayerSessionUserId fromUser, SyncMessage msg)
         {
@@ -1224,7 +1420,7 @@ namespace SyncPatchOC2.Net
             if (_lastSeqByUser.TryGetValue(fromUser, out lastSeq) && msg.Seq > lastSeq + 1)
             {
                 uint lost = msg.Seq - lastSeq - 1;
-                _csv.Append("host", msg.EntityId, "packet_loss", 0f, msg.Seq, 0f, "lost=" + lost);
+                _csv.Append("host", msg.EntityId, "packet_loss", -1f, msg.Seq, -1f, "lost=" + lost);
             }
             _lastSeqByUser[fromUser] = msg.Seq;
 
@@ -1239,8 +1435,15 @@ namespace SyncPatchOC2.Net
             if (!HostAuthority.IsOwner(msg.EntityId, fromUser))
             {
                 _log.Debug("[host] 拒绝 coord：实体归属不匹配 entity=" + msg.EntityId + " from=" + SafeName(fromUser));
-                _csv.Append("host", msg.EntityId, "coord_rejected", 0f, msg.Seq, 0f, SafeName(fromUser));
+                _csv.Append("host", msg.EntityId, "coord_rejected", -1f, msg.Seq, -1f, SafeName(fromUser));
                 return;
+            }
+
+            // v0.2.0：记录客机坐标新鲜度与效果位（EffectActive=1 时刷新该客机效果时刻）
+            _clientCoordAt[fromUser] = now;
+            if (msg.EffectActive)
+            {
+                _clientEffectAt[fromUser] = now;
             }
 
             // v0.1.6：干预期检测强制位移（重生/失活/瞬移），命中则立即撤销并交还原版
@@ -1267,7 +1470,7 @@ namespace SyncPatchOC2.Net
             float residual = HostAuthority.GetResidualDistance(msg.EntityId, msg.Position);
             if (residual < 0f)
             {
-                _csv.Append("host", msg.EntityId, "align_failed", 0f, msg.Seq, 0f, "entity missing");
+                _csv.Append("host", msg.EntityId, "align_failed", -1f, msg.Seq, -1f, "entity missing");
                 return;
             }
 
@@ -1301,8 +1504,11 @@ namespace SyncPatchOC2.Net
                 _eventPoses[msg.EntityId] = pose;
             }
 
-            // residual 采样：coord 10Hz 上报，CSV 独立节流到 2Hz，避免刷满截断
-            if (now - _lastResidualCsvTime >= ResidualCsvIntervalSeconds)
+            // v0.2.0 主机侧效果镜像：客机效果位=1 → 刷新并自行保持；同时驱动 HUD 与 residual 采样门控
+            UpdateHostEffectState(now, fromUser, msg);
+
+            // residual 采样（v0.2.0“有作用才写”）：仅在主机处于“干预中”效果保持期时按 2Hz 写，监测中不写
+            if (_hostEffectActive && now - _lastResidualCsvTime >= ResidualCsvIntervalSeconds)
             {
                 _lastResidualCsvTime = now;
                 _csv.Append("host", msg.EntityId, "residual", residual, msg.Seq,
@@ -1437,8 +1643,9 @@ namespace SyncPatchOC2.Net
 
         /// <summary>
         /// v0.1.5 主机物理帧后置平滑跟随：仅干预期且目标未过期（≤0.5s）时生效。
-        /// 以指数趋近（半衰期可配）朝最近上报坐标移动，并限制最大速度，用 MovePosition/MoveRotation
-        /// 写入刚体，不直接改 velocity；残差在跟随后测量，交还/看门狗阈值沿用 v0.1.4。
+        /// v0.2.0：以指数趋近（默认半衰期 40ms）朝最近上报坐标移动（MovePosition/MoveRotation，默认上限
+        /// 15m/s、1440°/s），并把刚体 velocity/angularVelocity 同步为实际推进速度（受上限保护）；
+        /// 残差在跟随后测量，看门狗阈值沿用 v0.1.4。
         /// </summary>
         public void StepHostFollow(PlayerControls controls, float now)
         {
@@ -1485,7 +1692,7 @@ namespace SyncPatchOC2.Net
                 return;
             }
             float halfLife = Mathf.Clamp(_config.HostFollowHalfLifeMs.Value, 10f, 500f) * 0.001f;
-            float maxSpeed = Mathf.Clamp(_config.HostFollowMaxSpeedMps.Value, 0.5f, 20f);
+            float maxSpeed = Mathf.Clamp(_config.HostFollowMaxSpeedMps.Value, 0.5f, 30f);
             float alpha = 1f - Mathf.Pow(0.5f, dt / halfLife);
             Rigidbody body = state.Body;
 
@@ -1500,12 +1707,50 @@ namespace SyncPatchOC2.Net
             if (step.sqrMagnitude > 1e-10f)
             {
                 body.MovePosition(current + step);
+                // v0.2.0：同步线速度为实际推进速度（受同一上限保护），保持速度连续：
+                // 车上物品/推挤/松手继承拿到的就是副本真实移动速度，而不是旧值或 0
+                Vector3 syncVelocity = step / dt;
+                float syncSpeed = syncVelocity.magnitude;
+                if (syncSpeed > maxSpeed && syncSpeed > 1e-6f)
+                {
+                    syncVelocity *= maxSpeed / syncSpeed;
+                }
+                body.velocity = syncVelocity;
             }
+            else
+            {
+                body.velocity = Vector3.zero;
+            }
+
             if (state.HasRotation)
             {
-                float maxTurn = Mathf.Clamp(_config.HostFollowMaxTurnDegPerSec.Value, 90f, 1440f);
-                Quaternion next = Quaternion.Slerp(body.rotation, state.Rotation, Mathf.Clamp01(alpha));
-                body.MoveRotation(Quaternion.RotateTowards(body.rotation, next, maxTurn * dt));
+                float maxTurn = Mathf.Clamp(_config.HostFollowMaxTurnDegPerSec.Value, 90f, 2880f);
+                Quaternion beforeRotation = body.rotation;
+                Quaternion next = Quaternion.Slerp(beforeRotation, state.Rotation, Mathf.Clamp01(alpha));
+                next = Quaternion.RotateTowards(beforeRotation, next, maxTurn * dt);
+                body.MoveRotation(next);
+                if (!body.freezeRotation)
+                {
+                    // 同步角速度为实际旋转速度（度/秒 → 弧度/秒，受转向限速保护）
+                    Quaternion deltaRot = next * Quaternion.Inverse(beforeRotation);
+                    float angle;
+                    Vector3 axis;
+                    deltaRot.ToAngleAxis(out angle, out axis);
+                    if (angle > 180f)
+                    {
+                        angle -= 360f;
+                    }
+                    float maxAngular = maxTurn * Mathf.Deg2Rad;
+                    float angular = Mathf.Clamp(angle * Mathf.Deg2Rad / dt, -maxAngular, maxAngular);
+                    if (axis.sqrMagnitude > 1e-8f && Mathf.Abs(angular) > 1e-5f)
+                    {
+                        body.angularVelocity = axis.normalized * angular;
+                    }
+                    else
+                    {
+                        body.angularVelocity = Vector3.zero;
+                    }
+                }
             }
         }
 
@@ -1570,6 +1815,8 @@ namespace SyncPatchOC2.Net
             _interveningUsers.Remove(user);
             _lastInterveneCoord.Remove(user);
             _hardResidualSince.Remove(user);
+            _clientEffectAt.Remove(user);
+            _clientCoordAt.Remove(user);
             _entityByUser.Remove(user);
             _lastSeqByUser.Remove(user);
             if (entity != 0)
@@ -1593,7 +1840,8 @@ namespace SyncPatchOC2.Net
                           " residual=" + residual.ToString("F3", CultureInfo.InvariantCulture) +
                           " user=" + SafeName(user));
             }
-            _csv.Append("host", entity, "drift_revoke", residual, seq, rttValue, detail);
+            _csv.Append("host", entity == 0 ? -1 : (long)entity, "drift_revoke", residual, seq, rttValue, detail);
+            UpdateHostEffectState(now, null, null);
 
             Server target = server ?? _bridge.GetServer();
             if (target != null)
@@ -1620,7 +1868,6 @@ namespace SyncPatchOC2.Net
             if (!was)
             {
                 _log.Info("[client] 收到主机 ack，握手完成");
-                _csv.Append("client", _localEntityId, "ack", 0f, msg.LastSeq, _lastRtt, "handshake ok");
             }
         }
 
@@ -1657,6 +1904,11 @@ namespace SyncPatchOC2.Net
             _remotePoses.Clear();
             _eventPoses.Clear();
             _eventItems.Clear();
+            _clientEffectAt.Clear();
+            _clientCoordAt.Clear();
+            _hostEffectActive = false;
+            _hostEffectStartAt = 0f;
+            _hostEffectUser = null;
             foreach (KeyValuePair<uint, HostFollowState> kv in _hostFollows)
             {
                 RestoreFollowInterpolation(kv.Value);
@@ -1684,6 +1936,10 @@ namespace SyncPatchOC2.Net
             _lastLocalPos = Vector3.zero;
             _lastLocalPosTime = 0f;
             _forcedMoveSuppressUntil = 0f;
+            _effectActive = false;
+            _lastEffectAt = -999f;
+            _effectEpisodeStart = 0f;
+            _effectPeakMeters = 0f;
         }
 
         private static string SafeName(IOnlineMultiplayerSessionUserId user)
