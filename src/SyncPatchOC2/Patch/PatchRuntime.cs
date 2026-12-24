@@ -38,6 +38,11 @@ namespace SyncPatchOC2.Patch
         private static bool s_EventDiagActive;
         private static string s_EventDiagAction;
         private static uint s_EventDiagChefId;
+        // v0.1.8：RunCorrection 前缀快照，供 Postfix 量出原版实际纠正量
+        private static bool s_CorrSampleValid;
+        private static uint s_CorrPreEntityId;
+        private static Vector3 s_CorrPrePos;
+        private static Vector3 s_CorrPreVel;
 
         public static void Initialise(LogRouter log, PluginConfig config, RoleDetector role, GameBridge bridge,
                                       ChannelHub hub, CircuitBreaker circuit, DiagnosticCsv csv)
@@ -254,12 +259,15 @@ namespace SyncPatchOC2.Patch
         }
 
         /// <summary>
-        /// RunCorrection prefix：返回 false 跳过原版纠正。
-        /// v0.1.3：观察本次原版纠偏量（用于按需触发 / 交还稳定判定），仅在
-        /// 客机已握手且正处于干预期、且实体匹配本地实体时才跳过；其余一律原版。
+        /// RunCorrection prefix：
+        /// - 干预期且实体匹配本地厨师：跳过原版纠正；同时用「主机最近下发位置与本地位置之差」作交还观察
+        ///   （该差值含单向延迟，实际只有站定时才稳定 ≤ 交还阈值）。
+        /// - 其余（非干预期 / 非本地厨师）：放行原版，并在调用前快照位置/速度，供 Postfix 量出
+        ///   **原版这一次实际施加的纠正量**（用于按需触发；不再用陈旧服务端快照的原始距离，那是延迟而非回弹）。
         /// </summary>
         public static bool ShouldRunCorrection(ClientChefSynchroniser instance)
         {
+            s_CorrSampleValid = false;
             if (!s_Initialised || !s_Config.PatchEnabled.Value)
             {
                 return true;
@@ -275,15 +283,25 @@ namespace SyncPatchOC2.Patch
             try
             {
                 uint entityId = GetEntityIdOf(instance);
-                float distance = GetCorrectionDistance(instance);
-                s_Hub.ObserveClientCorrection(entityId, distance);
-                if (!s_Hub.ServerAcked || !s_Hub.IsClientIntervening)
+                if (entityId == 0 || entityId != s_Hub.LocalEntityId)
                 {
                     return true;
                 }
-                if (entityId != 0 && entityId == s_Hub.LocalEntityId)
+                if (s_Hub.ServerAcked && s_Hub.IsClientIntervening)
                 {
-                    return false;
+                    s_Hub.ObserveClientIntervention(entityId, GetServerGap(instance));
+                    // 交还可能在观察中触发；一旦交还本帧即放行原版
+                    return !s_Hub.IsClientIntervening;
+                }
+                if (instance != null)
+                {
+                    Rigidbody rb = instance.GetComponent<Rigidbody>();
+                    Vector3 pos = rb != null ? rb.position : instance.transform.position;
+                    Vector3 vel = rb != null ? rb.velocity : Vector3.zero;
+                    s_CorrPreEntityId = entityId;
+                    s_CorrPrePos = pos;
+                    s_CorrPreVel = vel;
+                    s_CorrSampleValid = true;
                 }
             }
             catch (Exception ex)
@@ -293,8 +311,52 @@ namespace SyncPatchOC2.Patch
             return true;
         }
 
-        /// <summary>若未跳过原版纠正，本次大约会把客机从当前本地位置拉向主机权威位置多远（米）。</summary>
-        private static float GetCorrectionDistance(ClientChefSynchroniser instance)
+        /// <summary>
+        /// v0.1.8 RunCorrection Postfix：用调用前后位置/速度差计算原版这次实际纠正量（米等效）：
+        /// - 直接瞬移 = 位移距离（`Teleport` / 原地吸附）；
+        /// - 弹簧脉冲 = 速度增量 / CorrectionForce（原版每帧 `velocity += CorrectionForce * num6 * delta`，num6∈[1,2]，
+        ///   故结果是对真实 delta 的偏保守估计）；新速度≈0（原版清零/停步分支）不计为弹簧项。
+        /// 仅作触发判据与 `vanilla_corr` 诊断采样，不写任何状态。
+        /// </summary>
+        public static void AfterClientCorrection(ClientChefSynchroniser instance)
+        {
+            if (!s_CorrSampleValid)
+            {
+                return;
+            }
+            s_CorrSampleValid = false;
+            if (!s_Initialised || s_Config == null || !s_Config.PatchEnabled.Value || s_Circuit == null || s_Circuit.IsTripped)
+            {
+                return;
+            }
+            if (s_Role == null || !s_Role.IsClient || s_Hub == null || instance == null)
+            {
+                return;
+            }
+            try
+            {
+                if (s_Hub.ServerAcked && s_Hub.IsClientIntervening)
+                {
+                    return;
+                }
+                Rigidbody rb = instance.GetComponent<Rigidbody>();
+                Vector3 pos = rb != null ? rb.position : instance.transform.position;
+                Vector3 vel = rb != null ? rb.velocity : Vector3.zero;
+                float jump = (pos - s_CorrPrePos).magnitude;
+                float dv = (vel - s_CorrPreVel).magnitude;
+                float force = Mathf.Max(0.01f, ClientChefSynchroniser.CorrectionForce);
+                float spring = vel.sqrMagnitude > 0.01f ? dv / force : 0f;
+                float correction = Mathf.Max(jump, spring);
+                s_Hub.ObserveClientVanillaCorrection(s_CorrPreEntityId, correction, jump, dv);
+            }
+            catch (Exception ex)
+            {
+                SafeRecord("after_correct", ex);
+            }
+        }
+
+        /// <summary>主机最近一次下发的厨师位置与本机当前位置之差（含单向延迟 + 服务端更新间隔，不是真实回弹量）。</summary>
+        private static float GetServerGap(ClientChefSynchroniser instance)
         {
             if (instance == null)
             {
@@ -308,7 +370,7 @@ namespace SyncPatchOC2.Patch
             }
             catch (Exception ex)
             {
-                SafeRecord("correction_distance", ex);
+                SafeRecord("server_gap", ex);
                 return 0f;
             }
         }

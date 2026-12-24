@@ -1,4 +1,4 @@
-# 实测测试卡（v0.1.7 · 协议 v4）
+# 实测测试卡（v0.1.8 · 协议 v4）
 
 > 目的：两台机器完成一次有据可查的实测，验证「按需介入 + 干预期主机平滑跟随 + 强制位移回退 + 事件物品精确位姿/松手速度继承」是否成立
 > （默认原版曲线，检测到反复回弹才临时介入、稳定即交还；干预期主机位置能跟上客机，投掷/放置/松手从客机按下位置与速度出手；重生/大炮/传送门不被拉回；连续操作不丢第二个投掷），
@@ -11,7 +11,7 @@
 | 项 | 要求 |
 |---|---|
 | 机器 | 两台 Windows PC（主机=Host，客机=Client），Steam 正版 Overcooked! 2，**版本一致** |
-| 依赖 | 两台均装 BepInEx 5 x86；**两台均使用 v0.1.7（协议 v4）**（v0.1.7 与 v0.1.3–v0.1.6 报文兼容，但强制位移回退/插值/精确物品位姿/松手速度继承需两端 v0.1.7；与 v0.1.2 及更早不互通）；产物置于 `Overcooked! 2\BepInEx\plugins\SyncPatchOC2\SyncPatchOC2.dll`（BepInEx 会递归加载 plugins 子目录） |
+| 依赖 | 两台均装 BepInEx 5 x86；**两台均使用 v0.1.8（协议 v4）**（v0.1.8 与 v0.1.3–v0.1.7 报文兼容，但强制位移回退/插值/精确物品位姿/松手速度继承/修正后的按需触发需两端 v0.1.8；与 v0.1.2 及更早不互通）；产物置于 `Overcooked! 2\BepInEx\plugins\SyncPatchOC2\SyncPatchOC2.dll`（BepInEx 会递归加载 plugins 子目录） |
 | 配置 | `Overcooked! 2\BepInEx\config\com.senn.oc2.syncpatch.cfg`（首次启动后自动生成） |
 | 对时 | 两机系统时间同步（NTP 或手动），误差 < 1 秒；否则跨机时间线对不上 |
 | 网络 | 默认真实网络；T4 延迟注入需要限速工具（可选，本机不强制） |
@@ -19,7 +19,7 @@
 **启动自检**（每台机各做一次）
 1. 清掉旧 `BepInEx\diagnostics.csv`（重命名归档）。
 2. 启动游戏到主菜单，徽标左下角出现黄色 `SyncPatch 未开启`（默认配置）。
-3. 看 `BepInEx\LogOutput.log` 含 `[SyncPatchOC2] v0.1.7 已加载`（两台均须 v0.1.7；与 v0.1.2 及更早不互通，旧包会直接丢弃并记 `version_dropped`）。
+3. 看 `BepInEx\LogOutput.log` 含 `[SyncPatchOC2] v0.1.8 已加载`（两台均须 v0.1.8；与 v0.1.2 及更早不互通，旧包会直接丢弃并记 `version_dropped`）。
 4. 确认 `com.senn.oc2.syncpatch.cfg` 已生成且含 基础 / 诊断 / 连接 / 同步与保护 / 按需介入 / 兜底平滑 / 状态徽标 七段中文配置（`连接 → 坐标上报频率（Hz）` 默认 10，`同步与保护 → 事件姿态最大借用距离（米）` 默认 6，`按需介入` 中 `常开模式` 默认 false、`主机跟随半衰期（毫秒）` 80、`主机跟随最高速度（米/秒）` 6、`主机跟随转向限速（度/秒）` 720、`强制位移判定距离（米）` 3、`强制位移回退保持（秒）` 2，**不再有** `主机副本追走（实验）` / `追走最大距离（米）` / `追走停止距离（米）`）；旧英文段与旧中文遗留键会按文件原文迁移取值（旧键行作为无害 orphan 保留）。
 
 **A/B 对照与测试配置**
@@ -76,6 +76,7 @@
 | `forced_move` | 客机 | 客机检测到强制位移并退出干预、进入抑制窗口（detail=`reason=forced_move;trigger=...;hold_s=...`） | 与主机 `drift_revoke reason=forced_move` 对应出现（或客机先检测到则反转） | 正常散步频繁出现 = 误触；始终不出现但主机有 `forced_move` = 客机侧检测漏 |
 | `walk_start` / `walk_end` | — | **v0.1.7 已删除**（v0.1.6 合成轴追走撤回；CSV 中不应再出现这两个事件） | 不出现 | 出现 = 仍在跑 v0.1.6 或更早 DLL |
 | `residual` | 主机 | 主机当前位置（含平滑跟随后的位置）与客机上报位置的偏差采样（2Hz；事件包带 `event=1`） | 仅干预期出现；稳态应较小且不持续上升 | 持续上升逼近漂移阈值 = 跟随没跟上或目标不可达（障碍/分歧） |
+| `vanilla_corr` | 客机 | v0.1.8：非干预期原版 `RunCorrection` 实际施加的纠正量（米）的每秒窗口最大值，列 `residual`=该值，detail=`jump=...;dv=...;window_s=...`；<0.05m 不写行 | 关补丁/监测期收集基线；正常对局应多为 0 或偶发小值 | 频繁大值（≥0.25）说明原版确实在反复回弹，是触发与调阈值的依据 |
 | `event_pose` | 主机 | 处理 ChefEvent 前临时借用客机事件瞬间姿态并同步携带物品本体/容器（detail=`action=Place|Throw|Take;matched=event|none;applied=1|0;item=exact|rigid|none;vel=0|1;lag_ms=...`） | 每次客机 Place/Throw/Take 出现 1 行，`matched=event` 为主，`applied=1`，`item=exact` 为主；松手/放下时 `vel=1` | `matched=none` 居多 = 事件姿态包晚到/丢失/未处于干预；`applied=0` 居多 = 超距（默认 6m）或对齐失败；`item=rigid/none` 居多 = 事件物品包未到/实体 ID 不匹配 |
 | `event_result` | 主机 | 原版 `OnChefEvent` 返回后厨师是否仍携带物品（detail=`action=Place|Throw|Take;held=1|0`） | 成功的投掷/松手/放置后 `held=0` | `held=1` = 主机原版未接受该次事件（如 `IsHeldItemInsideStaticCollision` 为真、未持有物品或放置判定失败）；与「丢不出去」现象对应 |
 | `align_failed` | 主机 | 测量偏差/借用姿态时实体不存在（detail=entity missing） | 0（偶发 1 次可记） | 频繁 = 实体 ID 对不上 |
@@ -102,11 +103,12 @@
 - 交互探针：按动作分组记录 `probe_client.total_ms` 的 p50 / p95，与同动作 `probe_host.proc_ms` 的 p50 / p95；`total - proc` 即网络+排队估算。
 - 事件姿态：`event_pose` 行 `matched=event` / `matched=none` 占比、`applied=1` 占比、`item=exact` 占比、`vel=1` 占比、`lag_ms` p50 / p95；`event_result` 行 `held=1` 次数与对应 `action`。
 - 强制位移：`drift_revoke reason=forced_move` 触发次数与 `trigger` 分布；正常散步应 0 次。
+- 原版纠正量基线：`vanilla_corr` 行数、每秒窗口最大值 p50/p95/max，与 `intervene_start` 次数对照（用于校准 `单次纠偏阈值`）。
 - HUD：按需期平时青蓝 `监测中`、触发转绿 `干预中`、交还回青蓝；常开期全程绿；T1/T5/T6 的预期红色与 CSV 事件时间对得上。
 
 ## 3. 判定
 
-**v0.1.7 硬验收（全部满足）**
+**v0.1.8 硬验收（全部满足）**
 1. **客机在干预期内不回弹**：常开模式（T3c）全程 0 回弹；按需模式（T3a）从 `intervene_start` 到 `intervene_end` 之间 0 回弹。
 2. **各视角曲线平滑无台阶**：T3c 常开模式全程、T3a 干预期内，客机自身视角、主机看客机及其他视角的移动曲线均与原版一致（无硬对齐造成的阶梯/闪现）；主机跟随期刚体插值开启、转向无甩头，退出后插值还原。
 3. **主机看客机位置对得上**：干预期内主机视角客机位置与客机实际位置一致（不再滞后到 0.8m 级别）；`residual` p50/p95 较 v0.1.4 实测基线明显下降且不持续上升；正常网络下无 `drift_revoke reason=hard`。

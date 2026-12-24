@@ -16,9 +16,10 @@ namespace SyncPatchOC2.Net
     /// <summary>
     /// Example 通道收发中枢（v0.1.3 按需介入，协议 v4）：
     /// - payload 注册（Example 未被本体占用）、双向 hello/ack 握手与心跳保活
-    /// - 静默监测：客机只挂只读钩子观察 RunCorrection 纠偏量，平时不发 coord、主机不硬对齐
-    /// - 按需触发：客机在滑动窗口内累计足够纠偏后开始干预；常开模式握手后直接保持干预
-    /// - 乾预期：客机跳过原版纠正并按 Coord.SendHz 上报位置+朝向；主机缓存姿态并在物理帧后置
+    /// - 静默监测：客机只挂只读钩子观察 RunCorrection 的**实际纠正量**（v0.1.8 起改用原版本次调用真实施加的
+    ///   位移/速度脉冲换算；旧版用服务端陈旧快照的原始距离，含单向延迟，会把正常走路误判为回弹），平时不发 coord、主机不硬对齐
+    /// - 按需触发：客机在滑动窗口内累计足够**真实**纠正后开始干预；常开模式握手后直接保持干预
+    /// - 干预期：客机跳过原版纠正并按 Coord.SendHz 上报位置+朝向；主机缓存姿态并在物理帧后置
     ///   以有界平滑跟随（半衰期/限速，MovePosition/MoveRotation，不改 velocity；目标 0.5s 过期交还原版）
     /// - v0.1.6：主机跟随期间临时插值 + 转向角速度上限；事件坐标独立缓存避免被普通包覆盖；
     ///   投掷/放置另发事件物品实体位姿（OpcodeEventItem）；主客机检测强制位移（重生/大跳变/失活）
@@ -26,8 +27,10 @@ namespace SyncPatchOC2.Net
     /// - v0.1.7：撤回合成移动轴追走（避免污染原版 Input 通道的主机侧按钮/朝向/轴状态）；
     ///   事件姿态一次性消费且仅在该客机干预期借用（不再用陈旧姿态处理事件）；
     ///   免费放下（Take）也补发事件姿态与物品位姿，供主机侧继承客机水平速度
+    /// - v0.1.8：按需触发的度量改为“原版这次实际纠正了多少”（prefix 快照→postfix 量位移/速度脉冲）；
+    ///   另以 ≤1Hz 写 `vanilla_corr` 采样供校准阈值与关/开对照
     /// - 事件姿态借用：临时搬运角色并同步携带物品本体与物理容器，返回时按仍携带与否还原或保留
-    /// - 客机自主交还：原版纠偏量连续稳定低于阈值 → 停发 coord、恢复原版纠正
+    /// - 客机自主交还：主机下发位置与本机位置之差连续稳定 ≤ 阈值（实际仅在站定后满足）→ 停发 coord、恢复原版纠正
     /// - 主机看门狗：跟随后的残差持续超硬上限 → 撤销干预（Ack.Ready=false 通知客机恢复原版）
     /// - 心跳超时、换关实体变化、异常熔断、异版本包限流记录、CSV 诊断
     /// 只走游戏既有通道，不发起任何外部连接。
@@ -115,6 +118,11 @@ namespace SyncPatchOC2.Net
         private float _lastRtt;
         private readonly Queue<float> _triggerTimes = new Queue<float>();
         private int _lastDroppedVersion = int.MinValue;
+        // v0.1.8：原版实际纠正量诊断窗口（供 vanilla_corr 采样）
+        private float _vanillaCorrMax;
+        private float _vanillaCorrMaxJump;
+        private float _vanillaCorrMaxDv;
+        private float _lastVanillaCorrCsvTime;
 
         // 客机侧：强制位移抑制（P0）
         private bool _lastLocalPosValid;
@@ -136,6 +144,8 @@ namespace SyncPatchOC2.Net
         private const float EventPoseFreshSeconds = 0.45f;       // 事件姿态有效期（超时视为未收到，事件按原版处理）
         private const float EventItemMaxAgeSeconds = 1f;         // 事件物品快照有效期（秒）
         private const float ForcedJumpSpeedFloor = 15f;          // 位置跳变判定附加速率下限（米/秒），防丢包后误判
+        private const float VanillaCorrCsvIntervalSeconds = 1f;  // vanilla_corr 采样窗口（≤1Hz 写一行）
+        private const float VanillaCorrCsvMinMeters = 0.05f;     // 窗口内最大原版纠正量低于此值不写行
 
         public bool ServerAcked { get { return _serverAcked; } }
         public bool IsClientIntervening { get { return _intervening; } }
@@ -823,11 +833,68 @@ namespace SyncPatchOC2.Net
         }
 
         /// <summary>
-        /// 客机：RunCorrection prefix 的只读观察入口（距离 = 若未跳过原版将纠正的量）。
-        /// - 未干预：按需模式滑窗统计达到阈值的纠偏，满足次数即开始干预；常开模式交给 TickClient。
-        /// - 干预中：按需模式若纠偏量连续稳定低于交还阈值则自主交还；常开模式不自动交还。
+        /// 客机：RunCorrection prefix 的干预期入口（跳过原版前的收敛观察）。
+        /// rawDistance = 主机最近下发位置与本机当前位置之差（含单向延迟 + 服务端更新间隔）。
+        /// 仅用于交还判定：连续 交还稳定时长 ≤ 交还阈值 且已满最短介入 → 交还并恢复原版纠正。
+        /// （该差值在移动中受延迟影响天然 > 阈值，因此实际只在站定后交还；见 v0.1.8 说明。）
         /// </summary>
-        public void ObserveClientCorrection(uint entityId, float distance)
+        public void ObserveClientIntervention(uint entityId, float rawDistance)
+        {
+            if (_config == null || !_config.PatchEnabled.Value || _role == null || !_role.IsClient)
+            {
+                return;
+            }
+            if (!_serverAcked || _localEntityId == 0 || entityId == 0 || entityId != _localEntityId)
+            {
+                return;
+            }
+            if (_circuit != null && _circuit.IsTripped)
+            {
+                return;
+            }
+            if (!_intervening)
+            {
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (now < _forcedMoveSuppressUntil)
+            {
+                return;
+            }
+            if (_config.AlwaysOnMode.Value)
+            {
+                return;
+            }
+            float handoverThreshold = Mathf.Max(0.01f, _config.HandoverMaxCorrectionMeters.Value);
+            if (rawDistance <= handoverThreshold)
+            {
+                if (_handoverStableSince < 0f)
+                {
+                    _handoverStableSince = now;
+                }
+                float stableNeed = Mathf.Max(0.2f, _config.HandoverStableSeconds.Value);
+                float minDuration = Mathf.Max(0f, _config.MinInterventionSeconds.Value);
+                if (now - _handoverStableSince >= stableNeed && now - _intervenedAt >= minDuration)
+                {
+                    string detail = "reason=handover;stable_s=" +
+                                    (now - _handoverStableSince).ToString("F1", CultureInfo.InvariantCulture) +
+                                    ";dist=" + rawDistance.ToString("F3", CultureInfo.InvariantCulture);
+                    ExitClientIntervention("handover", detail);
+                }
+            }
+            else
+            {
+                _handoverStableSince = -1f;
+            }
+        }
+
+        /// <summary>
+        /// 客机：RunCorrection postfix 的原版实际纠正量观察（非干预期，用于按需触发）。
+        /// v0.1.8：correctionMeters = 原版本次调用实际施加的纠正量（瞬移位移 或 弹簧速度增量/CorrectionForce），
+        /// 不再使用原始服务端快照距离（那含单向延迟×速度，正常走路也会超阈值）。
+        /// 另以 ≤1Hz 把窗口内最大纠正量写入 CSV `vanilla_corr`，供校准阈值/A-B 实测。
+        /// </summary>
+        public void ObserveClientVanillaCorrection(uint entityId, float correctionMeters, float posJumpMeters, float velocityDelta)
         {
             if (_config == null || !_config.PatchEnabled.Value || _role == null || !_role.IsClient)
             {
@@ -842,41 +909,37 @@ namespace SyncPatchOC2.Net
                 return;
             }
             float now = Time.unscaledTime;
-            if (now < _forcedMoveSuppressUntil)
+
+            // 诊断采样：窗口内最大值（窗口结束且有显著纠正时写一行，≤1Hz）
+            if (correctionMeters > _vanillaCorrMax)
             {
-                return;
+                _vanillaCorrMax = correctionMeters;
+                _vanillaCorrMaxJump = posJumpMeters;
+                _vanillaCorrMaxDv = velocityDelta;
+            }
+            if (now - _lastVanillaCorrCsvTime >= VanillaCorrCsvIntervalSeconds)
+            {
+                if (_vanillaCorrMax >= VanillaCorrCsvMinMeters)
+                {
+                    _csv.Append("client", entityId, "vanilla_corr", _vanillaCorrMax, _coordSeq, _lastRtt,
+                        "jump=" + _vanillaCorrMaxJump.ToString("F3", CultureInfo.InvariantCulture) +
+                        ";dv=" + _vanillaCorrMaxDv.ToString("F2", CultureInfo.InvariantCulture) +
+                        ";window_s=" + (now - _lastVanillaCorrCsvTime).ToString("F1", CultureInfo.InvariantCulture));
+                }
+                _lastVanillaCorrCsvTime = now;
+                _vanillaCorrMax = 0f;
+                _vanillaCorrMaxJump = 0f;
+                _vanillaCorrMaxDv = 0f;
             }
 
             if (_intervening)
             {
-                if (_config.AlwaysOnMode.Value)
-                {
-                    return;
-                }
-                float handoverThreshold = Mathf.Max(0.01f, _config.HandoverMaxCorrectionMeters.Value);
-                if (distance <= handoverThreshold)
-                {
-                    if (_handoverStableSince < 0f)
-                    {
-                        _handoverStableSince = now;
-                    }
-                    float stableNeed = Mathf.Max(0.2f, _config.HandoverStableSeconds.Value);
-                    float minDuration = Mathf.Max(0f, _config.MinInterventionSeconds.Value);
-                    if (now - _handoverStableSince >= stableNeed && now - _intervenedAt >= minDuration)
-                    {
-                        string detail = "reason=handover;stable_s=" +
-                                        (now - _handoverStableSince).ToString("F1", CultureInfo.InvariantCulture) +
-                                        ";dist=" + distance.ToString("F3", CultureInfo.InvariantCulture);
-                        ExitClientIntervention("handover", detail);
-                    }
-                }
-                else
-                {
-                    _handoverStableSince = -1f;
-                }
                 return;
             }
-
+            if (now < _forcedMoveSuppressUntil)
+            {
+                return;
+            }
             if (_config.AlwaysOnMode.Value)
             {
                 return;
@@ -892,7 +955,7 @@ namespace SyncPatchOC2.Net
                 _triggerTimes.Dequeue();
             }
             float minDistance = Mathf.Max(0.01f, _config.TriggerMinCorrectionMeters.Value);
-            if (distance >= minDistance)
+            if (correctionMeters >= minDistance)
             {
                 _triggerTimes.Enqueue(now);
                 int needHits = Mathf.Max(1, _config.TriggerMinCorrections.Value);
@@ -900,7 +963,7 @@ namespace SyncPatchOC2.Net
                 {
                     string detail = "reason=trigger;hits=" + _triggerTimes.Count +
                                     ";window_s=" + window.ToString("F1", CultureInfo.InvariantCulture) +
-                                    ";dist=" + distance.ToString("F3", CultureInfo.InvariantCulture);
+                                    ";dist=" + correctionMeters.ToString("F3", CultureInfo.InvariantCulture);
                     StartClientIntervention("trigger", detail);
                 }
             }
@@ -918,6 +981,10 @@ namespace SyncPatchOC2.Net
             _handoverStableSince = -1f;
             _lastCoordTime = -999f; // 下一帧立即上报首包
             _triggerTimes.Clear();
+            _vanillaCorrMax = 0f;
+            _vanillaCorrMaxJump = 0f;
+            _vanillaCorrMaxDv = 0f;
+            _lastVanillaCorrCsvTime = now;
             _log.Info("[client] 干预开始 reason=" + reason);
             _csv.Append("client", _localEntityId, "intervene_start", 0f, _coordSeq, _lastRtt, detail);
         }
@@ -952,6 +1019,10 @@ namespace SyncPatchOC2.Net
             _eventItemSeq = 0;
             _lastRtt = 0f;
             _triggerTimes.Clear();
+            _vanillaCorrMax = 0f;
+            _vanillaCorrMaxJump = 0f;
+            _vanillaCorrMaxDv = 0f;
+            _lastVanillaCorrCsvTime = 0f;
             _lastLocalPosValid = false;
             _forcedMoveSuppressUntil = 0f;
             if (wasIntervening)
@@ -1605,6 +1676,10 @@ namespace SyncPatchOC2.Net
             _lastRtt = 0f;
             _triggerTimes.Clear();
             _lastDroppedVersion = int.MinValue;
+            _vanillaCorrMax = 0f;
+            _vanillaCorrMaxJump = 0f;
+            _vanillaCorrMaxDv = 0f;
+            _lastVanillaCorrCsvTime = 0f;
             _lastLocalPosValid = false;
             _lastLocalPos = Vector3.zero;
             _lastLocalPosTime = 0f;
